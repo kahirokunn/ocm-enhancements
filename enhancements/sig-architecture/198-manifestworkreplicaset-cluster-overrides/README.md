@@ -72,13 +72,13 @@ Verified against `open-cluster-management-io/api` and `open-cluster-management-i
 - Let users keep one shared `manifestWorkTemplate` in MWRS and declare per-cluster
   differences separately.
 - Select target clusters by `ManagedCluster` label, and target manifests by resource identity.
-- Support JSON Patch (RFC 6902), JSON Merge Patch (RFC 7386) and Kubernetes strategic merge
+- Support JSON Patch (RFC 6902), JSON Merge Patch (RFC 7396) and Kubernetes strategic merge
   patch, including for custom resources.
 - Make the applied result deterministic: the same inputs always produce the same rendered
   `ManifestWork`.
 - Make override failures visible per cluster, and surface them to the MWRS rollout machinery
   rather than silently stalling.
-- Make it possible to tell which policy changed a given `ManifestWork`.
+- Make it possible to tell which policies were applied to a given `ManifestWork`.
 
 ### Non-Goals
 
@@ -115,9 +115,13 @@ template's `replicas: 2` everywhere else, without maintaining two copies of the 
 
 #### Story 3: a shared override reused by many workloads
 
-As a platform engineer, every workload my team distributes must carry a compliance label and
-run with the `eu-critical` `priorityClassName` on clusters in `region: eu`. I define that once
-as a policy, and each MWRS lists it by name rather than having the patch pasted into it.
+As a platform engineer, I want every Deployment my team distributes to carry a compliance
+label and run with `priorityClassName: eu-critical` on clusters in `region: eu`. I define
+one policy that sets `metadata.labels.compliance` and patches
+`spec.template.spec.priorityClassName`, and each Deployment's MWRS lists it by name.
+I use a separate policy for CronJobs, whose pod spec is at
+`spec.jobTemplate.spec.template.spec`: every patch in a policy applies to all manifests
+matched by its resource selectors.
 
 An earlier draft of this story also added a toleration. That part was removed because no
 patch type can append to `tolerations` on every workload; see the known limitation under
@@ -171,7 +175,8 @@ type ManifestOverridePolicy struct {
 type ManifestOverridePolicySpec struct {
     // ResourceSelectors selects the manifests this policy patches. A manifest is
     // selected if it matches any selector. Name and namespace accept "*" to match any
-    // value, as elsewhere in ManifestWork.
+    // value, as elsewhere in ManifestWork. The namespace comes from the template;
+    // a manifest with no namespace matches an empty namespace or "*".
     // +kubebuilder:validation:MinItems=1
     // +kubebuilder:validation:MaxItems=32
     ResourceSelectors []workv1.ResourceIdentifier `json:"resourceSelectors"`
@@ -208,16 +213,6 @@ type Patch struct {
     // controller-gen renders RawExtension as "type: object", and an RFC 6902 patch body
     // is a JSON array, so every JSONPatch would be rejected at admission.
     Patch apiextensionsv1.JSON `json:"patch"`
-
-    // AtomicValues sets what happens when a StrategicMergePatch would discard a value
-    // it cannot merge into: a list, map or struct that the schema marks atomic, or a
-    // list whose merge semantics the available schema does not describe. It applies
-    // only where the manifest already holds a non-empty value at that path; setting a
-    // value that is absent or empty discards nothing and is always allowed.
-    // Ignored for JSONPatch and JSONMergePatch.
-    // +kubebuilder:default=Reject
-    // +optional
-    AtomicValues AtomicValuePolicy `json:"atomicValues,omitempty"`
 }
 
 // PatchType is the format of a Patch body.
@@ -227,22 +222,10 @@ type PatchType string
 const (
     // PatchTypeJSONPatch is an RFC 6902 JSON Patch.
     PatchTypeJSONPatch PatchType = "JSONPatch"
-    // PatchTypeJSONMergePatch is an RFC 7386 JSON Merge Patch.
+    // PatchTypeJSONMergePatch is an RFC 7396 JSON Merge Patch.
     PatchTypeJSONMergePatch PatchType = "JSONMergePatch"
     // PatchTypeStrategicMergePatch is a Kubernetes strategic merge patch.
     PatchTypeStrategicMergePatch PatchType = "StrategicMergePatch"
-)
-
-// AtomicValuePolicy sets how a strategic merge patch treats a value it cannot merge
-// into.
-// +kubebuilder:validation:Enum=Reject;Replace
-type AtomicValuePolicy string
-
-const (
-    // AtomicValueReject fails the patch rather than discarding the existing value.
-    AtomicValueReject AtomicValuePolicy = "Reject"
-    // AtomicValueReplace replaces the whole value, for users who intend it.
-    AtomicValueReplace AtomicValuePolicy = "Replace"
 )
 
 // ManifestOverridePolicyList is a list of ManifestOverridePolicy.
@@ -282,27 +265,20 @@ reverse mapping must be unique for the same reason: two objects mapping the same
 
 Different versions of one resource are *not* a conflict. A type served at both `v1` and
 `v1beta1` may legitimately carry different list metadata per version, and the manifest's
-`apiVersion` selects which schema applies.
+`apiVersion` selects which schema applies. Managed clusters can serve different definitions
+of a resource. Their registrations are checked independently per version, including when
+the kind differs. A group/resource selector matches either version.
 
 `spec.target` has only `group` and `resource` — it names a type, not an instance. It is a
 type of its own rather than `ResourceIdentifier`, because `ResourceIdentifier` requires a
 `name` (`manifestConfigs` needs one) and a schema has none to give.
 
-Conflicts are rejected deterministically rather than resolved by picking a winner:
-
-- Both objects get a `Conflicting` condition naming the other, so the problem is visible on
-  the objects themselves and not only in controller logs.
-- Any render needing that schema fails for the affected cluster, with an error naming both
-  objects and the duplicated key. It does **not** fall back to treating the type as
-  schemaless: that would silently downgrade a merge to an atomic replacement, which is the
-  exact failure `atomicValues: Reject` exists to prevent.
-- Renders that do not touch the contested type are unaffected.
-
-Last-writer-wins and lowest-name-wins were both considered and rejected: either makes the
-rendered payload depend on creation order or on object naming, which contradicts the
-determinism guarantee in [Ordering](#ordering). A validating webhook rejecting the second
-object at admission is worthwhile hardening on top, but the controller-side rejection is
-required regardless, since a webhook cannot catch objects created while it is unavailable.
+The Hub mapping is authoritative. Report `Conflicting` on registrations that disagree
+with it or with another registration in either mapping direction, even when no MWRS
+references the type. A conflicting registration cannot supply a fallback mapping. If
+it claims the manifest's kind or resource, a custom-resource strategic merge fails
+even when the Hub has a schema. JSON Patch and JSON Merge Patch can still use the
+authoritative Hub mapping.
 
 ```go
 // ResourceOverrideSchema supplies list-merge metadata for a resource type, so that
@@ -338,9 +314,9 @@ type ResourceOverrideSchemaSpec struct {
     // +kubebuilder:validation:MinLength=1
     Version string `json:"version"`
 
-    // OpenAPIV3Schema describes the merge semantics of the paths a patch may touch.
-    // If the hub has the CRD, it is overlaid on the CRD schema; otherwise it is the
-    // whole schema. See Effective schema.
+    // OpenAPIV3Schema describes strategic merge for a custom resource. This fragment
+    // overlays the Hub CRD schema when present and supplies the full schema otherwise.
+    // A registration used only to map a built-in type can supply type: object.
     OpenAPIV3Schema apiextensionsv1.JSON `json:"openAPIV3Schema"`
 }
 
@@ -348,7 +324,7 @@ type ResourceOverrideSchemaSpec struct {
 type ResourceTypeIdentifier struct {
     // Group is the API group of the resource. Empty means the core group.
     // +optional
-    Group string `json:"group"`
+    Group string `json:"group,omitempty"`
 
     // Resource is the plural resource name, for example "services".
     // +kubebuilder:validation:MinLength=1
@@ -369,9 +345,9 @@ type ResourceOverrideSchemaStatus struct {
 }
 
 const (
-    // ResourceOverrideSchemaConditionConflicting is True when another
-    // ResourceOverrideSchema has the same uniqueness key. The message names the other
-    // object. While it is True, renders that need this type fail.
+    // ResourceOverrideSchemaConditionConflicting is True when this registration's
+    // mapping conflicts with a Hub mapping or another registration. The message
+    // identifies the conflict.
     ResourceOverrideSchemaConditionConflicting string = "Conflicting"
 )
 
@@ -443,25 +419,41 @@ full for that reason: every ancestor carries `type: object`, every map list decl
 `items` and the scalar property named by `x-kubernetes-list-map-keys`. A key that is named
 but not declared cannot be honoured.
 
+For example, an MWRS template can include a Knative `Service` with a container named
+`app`. A policy targeting `serving.knative.dev/services` can use a strategic merge patch
+for that container. This excerpt adds `TARGET=east` while preserving the container's
+image and other entries. The name needs to be in the template because rendering runs
+before admission in the managed cluster.
+
+```yaml
+type: StrategicMergePatch
+patch:
+  spec:
+    template:
+      spec:
+        containers:
+          - name: app
+            env:
+              - name: TARGET
+                value: east
+```
+
 The markers are the structural ones, `x-kubernetes-list-type` and
 `x-kubernetes-list-map-keys`, because those are what `structured-merge-diff` reads.
 
-This is a deliberate difference from the [custom OpenAPI schema example][kustomize-openapi]
-Kustomize documents, which uses the older `x-kubernetes-patch-strategy` /
-`x-kubernetes-patch-merge-key` pair that `strategicpatch` reads. The difference matters
-rather than being cosmetic: users will arrive carrying the Kustomize form, and an overlay
-supplying only those markers leaves the list with no effective merge metadata under the
-engine this proposal uses. The list would be treated as atomic, so the merge fails under the
-default `atomicValues: Reject`, or discards existing entries under `Replace`. Neither is
-acceptable as a silent outcome.
+The [Kustomize custom OpenAPI schema example][kustomize-openapi] uses the older
+`x-kubernetes-patch-strategy` and `x-kubernetes-patch-merge-key` markers that
+`strategicpatch` reads. These markers leave a list without merge rules in
+`structured-merge-diff`, which treats that list as atomic.
 
-`ResourceOverrideSchema` therefore rejects the legacy pair at validation, with an error
-giving the structural equivalent:
+`ResourceOverrideSchema` therefore rejects the legacy markers at validation. The error
+gives the structural equivalent where one exists:
 
 | Legacy marker | Structural equivalent |
 | --- | --- |
 | `x-kubernetes-patch-strategy: merge` + `x-kubernetes-patch-merge-key: name` | `x-kubernetes-list-type: map` + `x-kubernetes-list-map-keys: ["name"]` |
-| array with no `x-kubernetes-patch-strategy` | `x-kubernetes-list-type: atomic` |
+| `x-kubernetes-patch-strategy: merge` on a scalar list, with no merge key | `x-kubernetes-list-type: set` |
+| `x-kubernetes-patch-strategy: retainKeys` | No structural equivalent |
 
 Accepting both forms and converting internally was considered and rejected: it puts two ways
 of expressing one thing on a brand-new API, and commits us to keeping the conversion correct
@@ -469,31 +461,22 @@ forever, to save the author a one-line edit that the validation error spells out
 
 #### Effective schema
 
-Strategic merge for a custom resource needs a schema to convert against, and in alpha the
-hub may have none, so the resolution order has to be stated rather than assumed:
+For a custom resource, use the structural schema of the established Hub CRD that maps
+the manifest's version. A compatible registration can overlay merge markers.
+Without a Hub CRD schema, use the registered schema on its own. A strategic merge patch
+fails when neither source supplies a usable schema.
 
-1. If the hub has the CRD, its structural schema for the matching version is the base, and
-   the registered `ResourceOverrideSchema` is overlaid on it. Overlaid metadata wins.
-2. If the hub does not have the CRD, the registered schema is the base. There is nothing to
-   inherit.
-3. In both cases, any path the resulting schema does not describe falls back to the deduced
-   semantics `structured-merge-diff` uses for untyped data.
+An overlay inherits omitted structure and recursively extends `properties`, `items`
+and schema-valued `additionalProperties`. It can supply or change merge markers on
+that structure. It cannot change an existing JSON type or replace a CRD's explicit
+`additionalProperties` constraint. A list that stays a map inherits omitted keys.
+Changing it to `atomic` or `set` drops inherited map keys. Validate the resulting markers
+and scalar map keys against the combined structure and report an invalid path.
 
-Step 3 is the part that matters, because the fallback is not neutral. In the vendored
-`structured-merge-diff` v6, `DeducedParseableType` defines `__untyped_deduced_` with maps
-`separable` and lists `atomic`. So an undescribed map still merges field by field, while an
-**undescribed list is atomic**. Combined with the `atomicValues: Reject` default, a list the
-author forgot to describe fails the patch with an error naming the path, rather than
-silently replacing the list. That is the safe direction, and it is why the fallback is
-acceptable for alpha rather than a hole.
-
-The practical rule for authors is therefore narrow: describe every list you expect to merge,
-down to the scalar properties named as its map keys. Everything else may be omitted.
-
-This is also the sharpest argument for the agent-sourced schema cache in
-[open question 1](#open-questions). Once schemas are collected from the clusters that
-actually serve the type, step 2 stops being a hand-written document and the fallback stops
-being reachable in normal use.
+Convert the result with structured-merge-diff's preserve-unknown-fields behavior,
+respecting explicit `additionalProperties` constraints. At paths without merge metadata,
+the deduced type merges maps field by field and treats lists as atomic. To merge a
+container list by name, for example, describe that list and its `name` field in the schema.
 
 #### ManifestWorkReplicaSet references
 
@@ -506,18 +489,15 @@ type ManifestWorkReplicaSetSpec struct {
     // ... ManifestWorkTemplate, PlacementRefs and CascadeDeletionPolicy ...
 
     // OverridePolicies lists the ManifestOverridePolicy objects, in the same namespace,
-    // applied to this ManifestWorkReplicaSet. Order is significant: policies are
-    // applied in list order, so a later policy wins a conflict. See Ordering.
-    // +listType=map
-    // +listMapKey=name
+    // applied to this ManifestWorkReplicaSet. Each policy sees the result of the
+    // preceding entries. See Ordering.
+    // +listType=atomic
     // +kubebuilder:validation:MaxItems=16
     // +optional
     OverridePolicies []LocalOverridePolicyReference `json:"overridePolicies,omitempty"`
 }
 
 // LocalOverridePolicyReference names a ManifestOverridePolicy in the same namespace.
-// It is a struct rather than a plain string so that fields can be added later without
-// changing the type of spec.overridePolicies.
 type LocalOverridePolicyReference struct {
     // Name is the name of the ManifestOverridePolicy.
     // +kubebuilder:validation:MinLength=1
@@ -531,11 +511,16 @@ that shapes its payload, following the Kubernetes object model. This follows @ev
 proposal on [#202][pr-202-everpeace], and @kahirokunn's decision as approver on
 [#202][pr-202-kahirokunn-declarative] to keep the alpha API declarative.
 
-Names in `overridePolicies` are unique. The list is `+listType=map` keyed by `name`, so the
-API server rejects a duplicate and the validating webhook does not check for one. A name that
-does not exist yet is **not** rejected, so an MWRS and its policies can be applied in any
-order, for example by a GitOps tool syncing a directory. A listed policy that does not exist
-is reported on the MWRS (see [Failure handling](#failure-handling)), not ignored.
+The MWRS validating webhook rejects duplicate names on create and when an update changes
+`spec.overridePolicies`. Updates that leave that list unchanged, including finalizer
+removal, can proceed even if the stored list has duplicates. The controller also checks for
+duplicates before rendering, including objects stored while that webhook was disabled.
+A duplicate fails rendering with `DuplicateOverridePolicy` naming the repeated policy.
+Server-side apply treats the ordered list as one atomic field, so a field manager that
+changes another manager's order must take ownership of the list. References are validated
+independently of policy existence so a GitOps tool can write the MWRS and its policies in
+either order. Rendering requires all listed policies. The MWRS reports the first missing
+policy in reference order as described under [Failure handling](#failure-handling).
 
 Adding policies to an MWRS automatically (default policies), and making some policies
 mandatory, are out of scope for alpha; see [open question 8](#open-questions).
@@ -641,96 +626,56 @@ for it is open question 8.
 
 #### Feature gate
 
-The feature is behind a new hub work feature gate, `ManifestOverridePolicy`, Alpha and off by
-default. It is named after the resource it adds, like the existing `ManifestWorkReplicaSet`
-gate, and it only has an effect when that gate is also enabled.
+`ManifestOverridePolicy` is a hub Work feature gate, off by default in alpha. Override
+rendering requires both this gate and `ManifestWorkReplicaSet`, a non-empty policy list
+and the `kube` Work driver. If both gates are enabled and an MWRS lists policies with
+an unsupported driver, report `OverridesRendered=False` with reason
+`UnsupportedWorkDriver` and skip Work changes for that MWRS. Finalization still runs
+when the MWRS is deleted.
 
-With the gate off:
+With the gate off, the controller uses the plain template and starts no override
+informers. The MWRS webhook rejects a create or update that adds a policy reference.
+Keeping, reordering or removing references is allowed, subject to duplicate validation.
+The `ManifestOverridePolicy` and `ResourceOverrideSchema` webhooks validate their objects
+whenever the APIs are served.
 
-- The MWRS controller starts none of the new informers, so a hub that does not use the
-  feature does not pay for the `ManagedCluster` cache. It ignores `spec.overridePolicies` and
-  renders the plain template.
-- The MWRS validating webhook rejects a create with a non-empty `spec.overridePolicies`, and an
-  update that adds an entry, with an error naming the feature gate. Put as one rule: the new
-  list must be a subset of the old one. An update that keeps or removes entries is allowed, so
-  an MWRS created while the gate was on can still be edited, and cleaned up, after it is turned
-  off. This is new logic. The existing webhook has no per-field gating: it is not installed at
-  all when the `ManifestWorkReplicaSet` gate is off (`pkg/work/webhook/start.go`), and its only
-  gate check rejects every request.
-- The controller removes the `OverridesRendered` condition and the `override-policies`
-  annotation wherever they are still set, since it no longer renders overrides.
-- The validating webhooks for `ManifestOverridePolicy` and `ResourceOverrideSchema` are not
-  registered, and the objects have no effect.
+Removing the last policy reference or disabling the gate makes the plain template the
+desired payload again. Clear `OverridesRendered` and restore existing Works in their
+rollout order, clearing policy provenance as each Work returns to the plain template.
 
-#### A single renderer, used by every call site
+#### Render, compare and write
 
-This is a correctness constraint, not a preference. It covers every place that copies the
-template. Today the MWRS controller has three, and two of them are drift detection:
+For each selected cluster, render a fresh copy of `spec.manifestWorkTemplate` using the
+cluster labels, the ordered policies and the resource mappings and schemas available for
+that reconcile. A patch can append to a list without accumulating entries across
+reconciles because rendering always starts with the template. The renderer returns the
+desired Work spec and, in order, the names of policies that ran at least one patch.
 
-| Site | Purpose |
-|---|---|
-| `manifestworkreplicaset_deploy_reconcile.go` (candidate build) | builds a candidate and calls `workapplier.ManifestWorkEqual` |
-| `manifestworkreplicaset_status_reconcile.go` | the same comparison, for status accounting |
-| `manifestworkreplicaset_deploy_reconcile.go` (create) | creates the `ManifestWork` |
+Use the same result for creation, drift detection and status. Compare the desired and live
+specs after applying the Work API defaults and normalizing embedded object metadata as the
+[API server does][crd-embedded-metadata]. Disregard generated timestamps as in the
+[existing comparison][sdk-work-comparison]. Preserve explicit `null` outside object
+metadata and preserve array order. For example, an omitted `updateStrategy.type` and the
+default `Update` compare equal. If the spec and policy provenance match the desired values,
+make no Work write. A spec match with an older agent observation still waits for the current
+generation to be applied.
 
-If overrides were applied only at creation, both comparison sites would compare an
-un-rendered template against a rendered live object. They would never agree. The cluster
-would stay `ToApply`, `Progressive` rollout would keep selecting the same clusters,
-`PlacementRolledOut` would never reach `Complete`, and the status counts would be wrong.
-
-Every such site must therefore route through one function:
-
-```go
-// Render returns the ManifestWorkSpec for one cluster: template with the patches of
-// every matching policy applied. It does not modify its arguments, and the same inputs
-// always produce the same output.
-func Render(template *workv1.ManifestWorkSpec, cluster *clusterv1.ManagedCluster,
-    policies []*workv1alpha1.ManifestOverridePolicy, types TypeResolver) (*Result, error)
-
-// TypeResolver maps a manifest's kind to its resource and its merge schema. It is
-// backed by hub discovery and by ResourceOverrideSchema objects.
-type TypeResolver interface {
-    ResourceFor(gvk schema.GroupVersionKind) (schema.GroupVersionResource, error)
-    // MergeSchema returns nil for a built-in type, which uses strategicpatch.
-    MergeSchema(gvk schema.GroupVersionKind) (*typed.ParseableType, error)
-}
-
-// Result is a rendered ManifestWorkSpec and the policies that changed it.
-type Result struct {
-    Spec *workv1.ManifestWorkSpec
-    // AppliedPolicies are the names of the policies that patched at least one
-    // manifest, in the order they were applied.
-    AppliedPolicies []string
-}
-```
-
-`Render` takes the whole `ManagedCluster` rather than its labels so that the templating
-enhancement, which will evaluate CEL against the cluster object, does not need a new
-signature. It returns an error of type `*RenderError`, which carries the policy, manifest,
-override and patch index of the failure.
-
-The two comparison sites also need a candidate whose metadata comes from the render, not from
-the live object. Today both copy the live `ManifestWork`'s `ObjectMeta` into the candidate
-before calling `ManifestWorkEqual`, so labels and annotations always compare equal and only
-the spec is checked. That stops being enough once the controller writes the `override-policies`
-annotation; the comparison rule is given under [Observability](#observability).
-
-A prototype with unit tests for the scenarios in [#198][issue-198] is in
-[ocm#1792][ocm-1792]. It still uses the earlier signature and will be updated to match.
+An unsuccessful render yields no desired payload. Keep the existing Work for the selected
+cluster and report the policy and affected manifest or type, as available. Diagnostics may
+include structural field paths and operation indices. Omit manifest values, patch bodies
+and raw library errors from status and logs.
 
 #### Ordering
 
-1. The policies listed in `spec.overridePolicies` are applied in list order, so a later
-   policy wins a conflict. Each MWRS sets its own order, so two MWRS can apply the same
-   policies in different orders without copying a policy. The list is `+listType=map`
-   keyed by `name`, and order still matters in such a list, as it does for
-   `initContainers`.
+1. Apply policies in `spec.overridePolicies` order. Each MWRS sets its own order, so two MWRS
+   can apply the same policies in different orders.
 2. Within a policy, `overrides` are evaluated in list order; an override contributes only if
    its `clusterSelector` matches the cluster.
 3. Within an override, `patches` are applied in list order.
 
-Later patches see the result of earlier ones. Because every list is ordered, two renders of
-the same inputs always produce the same bytes.
+Later patches see the result of earlier ones. A later successful write to the same field
+determines its value. If a patch fails, the cluster's render fails at that patch. Identical
+inputs produce identical rendered bytes.
 
 Policies have no `priority` field. An earlier draft had one, because policies then applied
 implicitly and there was no list to take an order from. With explicit references the list is
@@ -747,42 +692,55 @@ the work API and lets the implementation reuse the matching that `manifestConfig
 has. That is `resourceMatch` in `pkg/work/helper`, which is unexported today and has to be
 exported or moved.
 
-This requires mapping each manifest's `apiVersion`/`kind` to its resource, which the work hub
-does not do today — it needs a `RESTMapper`. A `RESTMapper` built from hub discovery covers
-built-in types and any CRD installed on the hub. For a type installed only on managed
-clusters, the mapping comes from the `kind`/`version`/`target` triple on its
-`ResourceOverrideSchema`, as described above.
+The resolver maps each manifest's `apiVersion` and `kind` to its resource. It first uses
+authoritative Hub mappings: the accepted plural and kind of an established Hub CRD for
+its served versions, or the discovery-backed `RESTMapper` for other APIs. If the Hub
+confirms that it has no mapping, use an unambiguous `kind`/`version`/`target` mapping
+from a `ResourceOverrideSchema`. This is also how an administrator supplies a mapping
+for a built-in API that the Hub does not serve. Failed discovery leaves the mapping
+unknown, as described in [Controller wiring](#controller-wiring).
 
-A manifest whose type neither route can resolve has no resource name to match against, but
-its group is still known from its `apiVersion`. The rule uses that:
+A manifest whose type cannot be resolved has no resource name to match against, but its
+group is still known from its `apiVersion`. The rule uses that:
 
 - If no selector names the manifest's group, the manifest cannot be a target and is left
   unpatched.
-- If a selector does name its group, the render fails for that cluster. The controller cannot
-  tell whether the selector was meant to match the manifest, and skipping it would drop an
-  override silently. The error names the manifest's `apiVersion` and `kind`, and says that a
-  `ResourceOverrideSchema` for that version, or the CRD on the hub, is missing.
+- If a selector does name its group, the controller cannot tell whether it was meant to
+  match the manifest. Unknown discovery blocks the render until there is an authoritative
+  observation. A confirmed missing or conflicting mapping fails the render and identifies
+  the manifest's `apiVersion` and `kind`.
 
 Only the selectors of policies that have an override matching the cluster are considered,
 since the others contribute no patch there.
 
-The check starts from the manifests in the template, not from the selectors. A selector that
-names a type the template does not contain is never an error: a shared policy legitimately
-selects types that a given MWRS does not ship. So deleting the Knative
+Selectors always match the original identity of each manifest in the template. A selector
+compares the namespace as written: an omitted manifest namespace matches an empty
+selector namespace or `*`, and does not match `default`. This also covers cluster-scoped
+manifests. The renderer does not perform managed-cluster namespace defaulting.
+A shared policy may select a type absent from a given template. Deleting the Knative
 `ResourceOverrideSchema` fails the MWRS whose template holds a `serving.knative.dev` manifest,
 and leaves alone the ones that list the same policy but ship only Deployments.
 
 #### Patch application
 
-- **JSONPatch** — RFC 6902, via `github.com/evanphx/json-patch/v5`. v5 is used deliberately:
-  v4 lets `replace` on a missing field succeed silently, v5 returns an error. `sdk-go`
-  already uses v5. Patches are applied with the library's default options, in which
-  `EnsurePathExistsOnAdd` and `AllowMissingPathOnRemove` are both off: an `add` never creates
-  a missing parent, and a `remove` of a missing path is an error.
-- **JSONMergePatch** — RFC 7386.
-- **StrategicMergePatch** — for built-in types the merge keys come from the Go types in
-  `client-go`'s scheme. For custom resources they come from the type's CRD schema, overlaid
-  with any `ResourceOverrideSchema` registered for that type.
+- **JSONPatch** — RFC 6902, using `github.com/evanphx/json-patch/v5`. Parents of `add`
+  targets and the targets of `remove` and `replace` must exist. Validate RFC 6901 pointers
+  and interpret array indices against the result of the preceding operations. Reject
+  negative indices and leading zeros on arrays. Support empty object keys and exact
+  numeric equality for `test`; an absent value cannot satisfy a test for JSON `null`.
+  Enforce these rules where the library's behavior differs. Charge each `copy` against a
+  per-Patch-entry budget equal to the Work manifest size limit, shared across all selected
+  manifests. Reject an over-budget copy before allocating its result.
+- **JSONMergePatch** — RFC 7396. Merge objects recursively and delete object members marked
+  `null`. Replace arrays in full, preserving any `null` within the replacement array. The
+  renderer uses a JSON Merge Patch implementation that preserves those array contents.
+- **StrategicMergePatch** — for built-in resources the merge keys come
+  from the Go types in `client-go`'s scheme, extended with `apiextensions.k8s.io/v1`
+  `CustomResourceDefinition`. The Go type supplies the merge keys even when a
+  registration supplies the resource mapping.
+  Custom resources use the [effective schema](#effective-schema). A GVK with neither a Go
+  type in the renderer's scheme nor a usable custom resource schema fails with an error
+  naming the GVK.
 
 For custom resources the implementation uses typed conversion plus merge from
 `sigs.k8s.io/structured-merge-diff`, which is already vendored in OCM, rather than
@@ -796,105 +754,111 @@ its first field.
 **What the result is defined as.** The two engines do not agree everywhere, so this proposal
 states what each one promises instead of claiming they are the same.
 
-- For a built-in type, a patch that is applied gives the result the Kubernetes API server's
-  own strategic merge patch gives for the same patch on the same object. It is computed by
-  the same library from the same Go types.
+- For a built-in type, the renderer uses Kubernetes strategic merge with the Go types
+  compiled into the Hub controller. A managed API server with the same patch metadata
+  produces the same merge. The managed API server still validates the rendered object.
 - For a custom resource, which the API server does not accept strategic merge patches for at
   all, the result is defined by the structural markers in the
   [effective schema](#effective-schema).
 
 The same patch can therefore merge differently when a custom resource embeds a structure that
-a built-in type also has. The known cases:
+a built-in type also has. Examples:
 
 | Field | Built-in (`strategicpatch`) | Custom resource (typed merge) |
 | --- | --- | --- |
 | `containers[].ports` | merged by `containerPort` | merged by `containerPort` and `protocol`, when the schema declares both |
 | `Service` `spec.ports` | merged by `port` | merged by `port` and `protocol`, when the schema declares both |
 | `topologySpreadConstraints` | merged by `topologyKey` | merged by `topologyKey` and `whenUnsatisfiable`, when the schema declares both |
-| `nodeSelector` and other maps marked atomic | merged key by key | one value, replaced as a whole |
+| `nodeSelector` and other maps marked atomic | merged key by key | treated as one value |
+| `metadata.finalizers` and `metadata.ownerReferences` | merged using the built-in metadata | atomic if the effective schema omits list merge metadata |
+| Deletion-only patch under a missing keyed entry | can add the entry, retaining the deletion marker when appended to an existing list | leaves the entry absent |
+| Deleting an item from a scalar list with `$deleteFromPrimitiveList` | supported for mergeable scalar lists | unsupported directive, including on a `set` list |
 
 In the first three rows, a patch entry that shares the first key with an existing entry and
 differs in the second overwrites that entry on a built-in, and is added next to it on a custom
-resource. Neither is an error. The last row is covered by `atomicValues`, below. An author who
-needs one exact outcome on every type should use a JSON Patch. Whether to run built-ins
-through the typed merge as well, which would remove the table, is
-[open question 9](#open-questions).
+resource. An author who needs one exact outcome on every type should use a JSON Patch.
+Whether to run built-ins through the typed merge as well, which would remove the table,
+is [open question 9](#open-questions).
 
-**Values that cannot be merged into.** When a strategic merge patch would discard a value it
-cannot merge into, the patch fails rather than silently replacing the value, unless the patch
-sets `atomicValues: Replace`. This covers:
+**Replacing an atomic value.** A strategic merge patch fails with the field path if it
+would replace an existing non-empty atomic value with a different value. For built-ins,
+this covers lists that strategic merge cannot merge. For custom resources, it covers
+lists marked atomic or without list merge metadata, and maps and structs marked
+`x-kubernetes-map-type: atomic`. The renderer allows setting an absent or empty value,
+keeping the same value, and supported explicit deletions. Compare decoded JSON values,
+ignoring object key order and preserving array order. On built-ins, `$patch: replace`
+can still replace a mergeable map or list. The atomic value check applies when that
+directive would replace an existing non-empty atomic value.
 
-- a list the schema marks atomic, or a map list whose keys cannot be honoured;
-- on the custom resource path, a map or struct the schema marks atomic
-  (`x-kubernetes-map-type: atomic`). `structured-merge-diff` treats these as one value, just
-  as it does an atomic list, and `MutatingAdmissionPolicy` refuses to mutate all three for the
-  same reason. On the built-in path there is nothing to guard, because `strategicpatch` merges
-  every map key by key.
+Use `JSONMergePatch` to intentionally replace an entire array. For example, this entry
+replaces the Deployment's `tolerations` with one entry:
 
-The check applies only where the manifest already holds a non-empty value at that path.
-Setting a value that is absent or empty discards nothing, so it is allowed under `Reject`.
-The outcome can then differ between two workloads that list the same policy, when one has the
-field and the other does not. The one that would lose data fails with an error naming the
-path, which is what the default is for.
+```yaml
+type: JSONMergePatch
+patch:
+  spec:
+    template:
+      spec:
+        tolerations:
+          - key: dedicated
+            operator: Equal
+            value: apps-a
+            effect: NoSchedule
+```
+
+Use `JSONPatch` with `replace` to replace an existing map at a specific path. A policy can
+list a strategic merge patch and a separate replacement patch in the order they should run.
 
 **Known limitation: appending to an atomic list.** `tolerations` is an atomic list with no
-merge key, on built-ins and custom resources alike. A strategic merge patch or a JSON Merge
-Patch can only set it as a whole, which drops the workload's own tolerations if it has any. A
-JSON Patch `add` to `/spec/template/spec/tolerations/-` appends, but fails when the template
-has no `tolerations` field, because `add` does not create the parent. So "append this entry,
-creating the list if needed" cannot be written as one patch that works on every workload,
+merge key, on built-ins and custom resources alike. JSON Merge Patch sets the list as a
+whole. A JSON Patch `add` to `/spec/template/spec/tolerations/-` appends, but fails when
+the template has no `tolerations` field, because `add` does not create the parent. So
+"append this entry, creating the list if needed" cannot be written as one patch that works on every workload,
 which is what a shared policy needs. Alpha does not solve this. A template that declares
 `tolerations: []` makes the `add` form work, at the cost of touching every template. Turning
 on `EnsurePathExistsOnAdd` would also work, but it makes `add` succeed where RFC 6902 says it
 fails, and strictness is the reason v5 was chosen. It is recorded here so that it is a known
 gap, not a surprise.
 
-**Deletion semantics must not diverge between built-ins and custom resources.** This is a
-trap in the approach above. A strategic merge patch deletes a field by setting it to `null`,
-and removes a list entry with the `$patch: delete` directive; `strategicpatch` implements
-both. `structured-merge-diff`'s `TypedValue.Merge` does not — it merges, and expresses
-removal through field-set subtraction in the apply path, not through nulls in the merge
-input. Using `strategicpatch` for built-ins and typed merge for custom resources would
-therefore give the same patch two different meanings depending on the target type, and the
-difference would be silent.
+**Deletion in strategic merge.** Both paths support `null` to delete an object field
+and `$patch: delete` to remove a keyed list entry. Built-ins delegate to
+`strategicpatch`. Custom resources require explicit deletion handling, because
+`structured-merge-diff`'s `TypedValue.Merge` does not interpret these forms as removals.
 
-The implementation must close this explicitly. Before the typed merge, the patch is scanned
-for `null` values and `$patch` directives; those are extracted and applied as removals
-against the merged result, so that `spec: {field: null}` and `$patch: delete` mean the same
-thing for a Knative `Service` as they do for a `Deployment`. Any directive that cannot be
-honoured for a custom resource is an error naming the directive and the path, never a
-silent no-op. The test plan covers deletion on both a built-in and a custom resource with
-the same patch body, asserting identical results.
+On the custom-resource path, apply those deletions before merging the rest of the patch.
+Use the full set of keys for a map-list entry. Deleting from a missing parent or entry
+does not create it. If a patch also re-adds a deleted entry, the new entry does not
+inherit the old fields. An explicit deletion under an atomic object removes just the
+targeted member. Apply the atomic replacement check to any remaining writes under that object.
+Preserve explicitly provided empty values when separating deletions from merge input.
+Other strategic merge directives, including `$patch: replace`, fail with the directive
+and path on the custom-resource path. Built-in patches follow native merge semantics,
+including the missing-parent cases shown above.
 
-**A `null` can be lost before the renderer sees it.** The patch body is stored in a custom
-resource, and how the policy is written to the API decides whether a `null` in it is stored.
-A create keeps it. An update of the policy that is sent as a merge patch does not: in a merge
-patch `null` means "remove this key", so client-side `kubectl apply`, `kubectl edit` and
-`kubectl patch --type=merge` drop a newly added `null` instead of storing it. The policy then
-renders without the deletion, and nothing reports an error, because the stored policy is
-valid. Deletions should therefore be written in a form that does not depend on `null`: a JSON
-Patch `remove`, or `$patch: delete` in a strategic merge patch. The renderer still honours a
-`null` that is present in the stored policy, and the test plan covers which write paths keep
-one.
+**Saving a policy that contains `null`.** Policy creation, full object replacement (`PUT`)
+and JSON Patch updates that replace the policy's patch body preserve explicit `null` values
+in that body. For example, a `JSONMergePatch` body of `{"data":{"legacy":null}}` remains
+unchanged through those writes, and rendering removes `data.legacy` from the target.
+The API server's [JSON Merge Patch library][apiserver-json-merge-patch] can instead
+[prune an added `null`][json-patch-v4-pruning] within the `overrides` array. A policy update
+sent as JSON Merge Patch can therefore succeed while dropping the deletion from the policy.
+This applies to client-side apply and `kubectl edit` when they send JSON Merge Patch for the
+CRD. The [Work update](#observability) preserves the result of rendering a stored
+policy, including any explicit `null` in the rendered manifest.
 
 #### Validation
 
-The `ManifestOverridePolicy` validating webhook checks what the CRD schema cannot:
+The policy webhook validates `clusterSelector`, the patch body for its declared type and
+the existing 64 KiB body limit. JSON Patch bodies contain up to 256 operations with valid
+pointers and required members. A present JSON `null` is a value. Merge patch bodies are
+objects. The schema webhook validates the OpenAPI fragment and its declared merge markers.
+Rules that need an inherited type or key property are checked against the
+[effective schema](#effective-schema) at render time.
 
-- the patch body matches its `type`: an array of operations for `JSONPatch`, each with a
-  valid `op` and `path`, and an object for `JSONMergePatch` and `StrategicMergePatch`;
-- every `clusterSelector` converts to a `labels.Selector`;
-- each patch body is at most 64 KiB once serialized. `apiextensionsv1.JSON` has no length
-  marker, so this cannot be a schema bound.
-
-It does not try to apply a patch, since that needs the manifests and the cluster, and it does
-not resolve `resourceSelectors`, since a type may be installed after the policy is created.
-Both are render-time checks and fail as described under [Failure handling](#failure-handling).
-
-The lists carry `MaxItems` bounds: 16 entries in `overridePolicies`, and 32 each in
-`resourceSelectors`, `overrides` and `patches`. They are starting values, generous for the
-stories above, and exist so that one object cannot make every render of an MWRS slow. Raising
-a bound later is compatible; lowering one is not, so they start loose rather than tight.
+Admission bounds the number of references, selectors, overrides and patches in each
+object. The [render budget](#render-limits) bounds their combined cost on a template.
+For example, a valid 200-operation patch matched against two manifests consumes 400
+operations of the cluster's render budget.
 
 #### RBAC
 
@@ -906,256 +870,155 @@ The work hub controller's `ClusterRole` gains:
 - `get`, `list`, `watch` on `managedclusters` (`cluster.open-cluster-management.io`) and on
   `customresourcedefinitions` (`apiextensions.k8s.io`). The controller has neither today.
 
-These are added only to the role the controller already has, and are unused while the gate
-is off. For users, the proposal ships aggregated roles so that namespace `admin` and `edit`
-can manage `ManifestOverridePolicy` in their namespace and `view` can read it.
-`ResourceOverrideSchema` is cluster-scoped and changes how every policy merges a type, so it
-is left to cluster administrators and is not aggregated.
+These permissions belong to the existing controller role. Administrators grant users read
+or write access to namespaced policies through explicit RBAC. Policy access is excluded
+from the standard `admin`, `edit` and `view` role aggregations. A user who can change a policy
+can change the payload of every MWRS that lists it, including a MWRS they cannot edit directly.
+MWRS authors choose policies whose writers they trust to modify their workloads.
+`ResourceOverrideSchema` is cluster-scoped and managed by Hub administrators.
 
 #### Identity invariant
 
-After all patches are applied, the rendered manifest's `apiVersion`, `kind`, `name` and
-`namespace` must equal the original's. A patch that changes any of them is an error. Without
-this, a patch could retarget a manifest at a different object, orphan the previously applied
-resource, and make `ManifestWork` status accounting meaningless.
+After each Patch entry, compare `apiVersion`, `kind`, `metadata.name` and `metadata.namespace`
+with the original manifest. A changed identifier fails the cluster's render at that entry.
+The next policy therefore cannot see a manifest temporarily renamed to another target.
 
 #### Controller wiring
 
-The MWRS controller gains four informers:
+Requeue an MWRS when a referenced policy changes, when a selected `ManagedCluster` is
+added, removed or changes labels, or when a relevant resource mapping or schema changes.
+Use the existing Placement-to-MWRS lookup and index policy references by name. For both
+mapping and schema changes, use one index of policies by selector API group. For each
+affected group, requeue MWRS that both reference a matching policy and contain a manifest
+from that group. A mapping change for `Gadget` can affect an MWRS with a `Widget` selector
+and a `Gadget` manifest in the same group. If an update moves between groups, check both
+the old and new group. Requeue each matching MWRS once. If a render produces the same
+desired Work, no write is needed. Recompute registration conflicts on mapping changes
+and registration events, even when no MWRS uses a registration.
 
-- `ManifestOverridePolicy`, to re-render when a policy changes. An index on the MWRS informer,
-  keyed by the policies each MWRS lists in `spec.overridePolicies`, lets a policy change
-  enqueue only those MWRS instead of every MWRS in the namespace. It has the same shape as the
-  existing `manifestWorkReplicaSetByPlacement` index.
-- `ManagedCluster`, because label selectors need cluster labels, which `PlacementDecision`
-  does not carry.
-- `ResourceOverrideSchema`, on create, update **and delete**. Merge metadata is an input to
-  the rendered output, so editing a schema changes what the manifest should be. Without this
-  watch, existing `ManifestWork`s keep the payload rendered under the old metadata until some
-  unrelated event happens to reconcile their MWRS, which is both wrong and hard to diagnose.
-  Deletion matters as much as update: removing a schema can turn a previously valid merge
-  into one that must now fail under `atomicValues: Reject`.
-- `CustomResourceDefinition` on the hub, because a hub CRD is an input in two ways:
-  - **Resource mapping, for every patch type.** The hub `RESTMapper` resolves
-    `resourceSelectors` through hub CRDs (see [Resource selection](#resource-selection)), so
-    creating or deleting a CRD, or changing the versions it serves, changes which manifests a
-    selector matches. Without this, a render that failed on an unresolvable type is never
-    retried once the CRD is installed, and a deleted CRD leaves the old render in place.
-  - **Effective schema, for strategic merge.** The hub CRD is the base of the
-    [effective schema](#effective-schema), so a schema change such as a list moving from `map`
-    to `atomic` changes the merge result.
+Use a shared Hub discovery snapshot for APIs outside established CRDs. For an affected
+group/version, discovery can confirm a mapping, confirm its absence, or fail to observe it.
+Use a registered mapping only after the Hub confirms absence. If discovery
+fails, leave that group/version unknown until a successful refresh. Established CRDs
+continue to provide their own mappings. After a CRD withdraws a mapping, wait for a fresh
+observation before relying on discovery for that group/version.
 
-  Unrelated CRD churn must not enqueue anything, so a CRD event is mapped to MWRS through the
-  policies. Which MWRS care about a group and resource depends on what their policies select,
-  so this cannot be one informer index. It is two lookups: an index on the policy informer
-  from group and resource to the policies whose selectors name it, then the MWRS index above
-  from those policies to the MWRS that list them. `ResourceOverrideSchema` events use the same
-  two lookups.
-
-  A newly created CRD is not in discovery until its `Established` condition turns `True`, and
-  that arrives as a status-only update. So the trigger is the condition, not the create event.
-  When `Established` or `NamesAccepted` changes, when the CRD is deleted, or when its served
-  versions change, the `RESTMapper` is reset and every MWRS found by the lookup is enqueued.
-  An update that changes only the schema enqueues just the MWRS whose policies carry a
-  strategic merge patch for that type. Other updates are dropped.
-
-  Discovery is the one input that is not an informer, and it can lag the condition briefly. A
-  render that failed because a type could not be resolved is therefore requeued with backoff.
-  No other render failure is retried on a timer: every other input is watched, and rendering
-  unchanged inputs again gives the same error.
-
-The `ManagedCluster` informer is the significant cost. It caches every `ManagedCluster` on the
-hub and must re-render affected MWRS when labels change. Mitigations to measure before
-committing: an informer `transform` that drops `managedFields` and `status`, and event
-filtering so that only an add, a delete or a label change enqueues work. Add and delete have
-to stay: a selected cluster whose `ManagedCluster` is not in the cache is a render failure
-(see [Failure handling](#failure-handling)), and it has to be rendered again when the object
-appears. Dropping `status` is safe only while selection reads labels alone. `Render` is given
-the whole object so that templating can read more of it later, and the transform has to be
-revisited when that lands. See [Risks and Mitigation](#risks-and-mitigation).
+Refresh the shared snapshot periodically to observe aggregated APIs, and requeue affected
+registrations and MWRS when a mapping or its availability changes. If a selected manifest's
+mapping is unknown, report the group/version and retry after refresh. A discovery failure
+in another group/version does not block type resolution for this manifest.
 
 #### Failure handling
 
-A render failure belongs to one cluster. For that cluster the implementation:
+A failed render leaves the selected cluster's existing Work as it is. It writes no new
+Work for that cluster and cannot count it as updated. A missing listed policy fails
+rendering for every selected cluster. Report the missing policy even when there are no
+selected clusters. A missing `ManagedCluster` fails that cluster's render, since evaluating
+its selectors against empty labels could remove a required override.
 
-- does not create or update the `ManifestWork`. An existing one is left as it is;
-- reports the cluster to the rollout machinery as `TimeOut`, so that it counts toward
-  `maxFailures` at once (the reasoning is below);
-- does not count the cluster as up to date, so `PlacementRolledOut` cannot become `Complete`
-  while a selected cluster fails to render;
-- sets the MWRS `OverridesRendered` condition to `False` with reason `RenderFailed` (see
-  [Observability](#observability)), so a failure anywhere is visible without inspecting each
-  cluster;
-- includes the offending policy, manifest index, override index and patch index in the
-  message. The prototype's `RenderError` already carries exactly these.
+On `409 Conflict`, read the latest Work and compare again before retrying the update.
+Report other API write rejections as apply errors and retry through the controller queue.
+Rejected writes leave the existing Work in place.
 
-**Why `TimeOut`.** The other two statuses each fail in a different way. A cluster left in
-`ToApply` never counts toward `maxFailures`, so the rollout stalls without saying why.
-`Failed` counts, but the rollout handler then measures `progressDeadline` from the status's
-`LastTransitionTime`, and the controller takes that time from `ManifestWork` conditions. A
-render failure writes no work, so there is no such time: the deadline would start again on
-every reconcile and the cluster would hold a `maxConcurrency` slot for good. There is also
-nothing to wait for: a render gives the same result until one of its inputs changes, and
-every input change triggers a new render. `TimeOut` is the status the handler gives a cluster
-once its deadline has passed, and the handler accepts it as input. It counts toward
-`maxFailures`, holds no slot, and needs no per-cluster timestamp to be stored.
+#### Rollout
 
-**What is isolated, and what is not.** Rendering is isolated per cluster: one cluster's
-failure never changes the payload rendered for another. Whether the rollout carries on is the
-rollout strategy's decision, as it is for a cluster whose workload fails:
+`All` writes each successful render. In `Progressive` and `ProgressivePerGroup`, use the
+existing stage order and concurrency rules. The override path supplies render outcomes
+through an opt-in SDK entry point. Plain-template MWRS and add-on callers keep using the
+existing entry point.
 
-- `All` carries on to every other cluster.
-- `Progressive` and `ProgressivePerGroup` count the failed cluster toward `maxFailures`, which
-  defaults to 0. With the default, one render failure stops the rollout from reaching further
-  clusters until it is fixed. Clusters that already have the new payload keep it.
+- Count Works awaiting agent observation, still progressing or soaking before selecting
+  new candidates, even if their next render fails or awaits discovery.
+  Compare `Applied.observedGeneration` with `metadata.generation` to recognize an
+  unobserved write. Report the Placement and cluster waiting for observation.
+  Use the workload deadline once the current generation
+  has been observed. Keep the SDK's existing [soak calculation][sdk-rollout-soak] from
+  `Progressing.lastTransitionTime`, which can predate the current generation.
+- Plan progressive spec writes from a current read of the MWRS's owned Works. The
+  informer can still show the previous generation after a successful write. If that read
+  fails, retry without creating or updating Work specs from the stale plan.
+- At the point where the strategy would select a cluster, charge a failed render against
+  that stage's `maxFailures` without using a concurrency slot. Count a cluster with both
+  a render failure and a workload timeout once. A render failure adds no entry to
+  `ClustersTimeOut`. A stage that exceeds its budget returns no new writes. Mandatory
+  groups have zero failure budget. Breaching that budget returns `MaxFailureBreach`
+  and blocks later groups even with empty candidate and workload timeout lists.
+- If a selected candidate is waiting for discovery, pause further selection in that
+  stage until the inputs change. Later stages wait as usual. Discovery pending neither
+  consumes the failure budget nor starts a workload deadline. Report the blocked cluster
+  and API group/version in `PlacementRolledOut`.
 
-This is what surfacing failures to the rollout machinery means in practice: a policy edit
-that breaks one cluster halts a progressive rollout the same way a bad image would.
+Keep the existing Placement assignment and cleanup behavior. A Work can be deleted when
+its cluster is no longer selected or the owning Placement reference is removed, even if
+another Placement will distribute to the same cluster. Finalization and duplicate cleanup
+continue independently of rendering.
 
-**What keeps running.** Work that does not depend on a render is not held back by a failure:
-deleting the `ManifestWork`s of clusters the placement no longer selects, of placements
-removed from the spec, and of duplicates; the finalizer when the MWRS is deleted; and status
-accounting over the existing `ManifestWork`s. While `OverridesRendered` is `False`,
-`ManifestworkApplied` is `NotAsExpected` with the same message, so the clusters that did
-render cannot report overall success. The controller already does this when a `Placement` is
-missing.
+#### Render limits
 
-Three cases use the same path, and differ only in how many clusters they affect.
+Use the [Work webhook's manifest size limit and accounting][ocm-manifest-limit], with
+its 500 KiB default. Check the whole Work after each patch and JSON Patch operation.
+For one cluster, allow up to 256 executed operations and cumulative input of 16 times
+the manifest limit. Charge each operation for the serialized manifest it patches and
+the operation input. Reject operations that would exceed a count, input or copy budget
+before applying them.
 
-**A rendered work over the size limit** fails the render for that cluster. The work webhook
-rejects a `ManifestWork` whose manifests total more than the manifest limit, 500 KiB by
-default ([validator.go][ocm-manifest-limit]), and a patch can push the template over it on one
-cluster only. The renderer checks the rendered size against the same configured limit, so
-the cluster takes the `TimeOut` path above with a message naming the size, instead of
-surfacing as an apply error from the webhook.
-
-**A listed policy that does not exist** fails the render for every selected cluster, since
-none of them can be rendered without it. `OverridesRendered` is `False` with reason
-`OverridePolicyNotFound` naming the policy. Everything above then follows: existing
-`ManifestWork`s are left as they are rather than rewritten to the template without that
-policy, a newly selected cluster gets no `ManifestWork`, the works of clusters that are no
-longer selected are still deleted, and `PlacementRolledOut` stays `Progressing` with a message
-naming the policy. Rendering resumes when the policy is created or the reference is removed.
-Leaving the works alone is the safer direction: if a policy is deleted by mistake, the
-workload keeps running as it was. It is also what the controller does today for a missing
-`Placement`, whose works it retains while the conditions say why.
-
-**A selected cluster with no `ManagedCluster` in the cache** fails the render for that
-cluster. It is not rendered as a cluster with no labels, which would rewrite its
-`ManifestWork` to a payload without the overrides its labels would have selected. This
-happens when a `ManagedCluster` is deleted while a `PlacementDecision` still lists it, and it
-ends when the placement drops the cluster and the work is deleted in the normal way.
+Validate the final result before rollout selection, including the API server's rules for
+[embedded object metadata][crd-embedded-validation]. Reject unknown metadata fields and
+invalid values such as a malformed label or an embedded `generateName`. Admission can
+still reject a locally valid result, which the controller reports as an apply error.
 
 #### Observability
 
-Two mechanisms, in the spirit of `ManagedClusterAddOn.status.configReferences`: the object
-that was changed says what changed it, and the object the user owns says whether it worked.
+The controller records the policies that ran at least one patch in the Work annotation
+`work.open-cluster-management.io/override-policies`, in application order. For example,
+`base,prod,prod-hotfix` lists three policies. Omit the key if none applied. A policy list
+can change without changing the spec when a later policy writes the same fields, so
+compare and repair the annotation independently of the spec.
 
-**On each `ManifestWork`: an annotation.**
+When updating an existing Work on the override path, or restoring one that still carries
+policy provenance, copy the live Work and use the Kubernetes API's `Update` operation.
+Keep the `resourceVersion` from the read so the API server rejects stale writes. On the
+copy, set the rendered spec and the `override-policies` annotation as needed. If only the
+annotation differs, leave the spec as read. Other labels and annotations on the Work
+object keep their live values. A spec update replaces any edits to embedded manifests,
+including their labels and annotations, with the rendered values. `Update` preserves
+explicit `null` values in the rendered manifests. Newly created Works still use the
+existing MWRS ownership and Placement metadata.
 
-```go
-const (
-    // ManifestWorkOverridePoliciesAnnotationKey is set by the MWRS controller on each
-    // ManifestWork it renders. The value is a comma-separated list of the names of the
-    // ManifestOverridePolicy objects that patched at least one manifest, in the order
-    // they were applied. It is not set when no policy patched the ManifestWork.
-    ManifestWorkOverridePoliciesAnnotationKey = "work.open-cluster-management.io/override-policies"
-)
-```
+The MWRS `OverridesRendered` condition summarizes selected clusters:
 
-For example, `work.open-cluster-management.io/override-policies: base,prod,prod-hotfix`. Names
-are enough because policies are in the MWRS namespace.
+| Status | Reason | Meaning |
+|---|---|---|
+| `True` | `AsExpected` | All selected clusters rendered. |
+| `False` | `UnsupportedWorkDriver` | The configured Work driver cannot render overrides. |
+| `False` | `DuplicateOverridePolicy` | A policy name appears more than once. |
+| `False` | `OverridePolicyNotFound` | A listed policy is missing. |
+| `False` | `RenderFailed` | At least one cluster failed to render. |
+| `Unknown` | `DiscoveryPending` | Discovery is pending for at least one cluster and no render failed. |
 
-An annotation rather than a status field, because `ManifestWork` status is written by the work
-agent, while the hub controller owns the object's spec and metadata. It already sets the
-`work.open-cluster-management.io/manifestworkreplicaset-owner` annotation the same way.
-
-The annotation has to change whenever the applied policies or their order change, including
-when the rendered spec does not. That happens: if `prod` is removed from an MWRS that also lists
-`prod-hotfix`, and `prod-hotfix` already overrode every field `prod` set, the spec is
-identical and only the provenance differs. The two drift-detection sites do not detect this
-today. `ManifestWorkEqual` compares the annotation maps exactly, by length and by value, but
-both sites copy the live object's `ObjectMeta` into the candidate first, so the annotations
-it is given always match.
-
-The implementation therefore compares this one key at both drift-detection sites, against
-the rendered value: it must be absent when no policy applied, and equal to the rendered value
-otherwise. The rest of the live metadata is still copied, because comparing the whole map
-would report an annotation set by any other controller as drift. The apply path needs no
-change: its candidate is built from scratch, so `ManifestWorkEqual` already sees the
-difference there. A provenance-only change is applied like any other update. It does not
-change the `ManifestWork`'s generation, so the cluster returns to its previous rollout status
-on the next reconcile.
-
-**On the MWRS: one condition.**
-
-```go
-const (
-    // ManifestWorkReplicaSetConditionOverridesRendered reports whether the listed
-    // override policies rendered for every selected cluster. It is set only when
-    // spec.overridePolicies is not empty.
-    ManifestWorkReplicaSetConditionOverridesRendered string = "OverridesRendered"
-
-    // ReasonRenderFailed means the render failed for one or more clusters.
-    ReasonRenderFailed = "RenderFailed"
-
-    // ReasonOverridePolicyNotFound means a listed policy does not exist.
-    ReasonOverridePolicyNotFound = "OverridePolicyNotFound"
-)
-```
-
-| Status | Reason | When |
-| --- | --- | --- |
-| `True` | `AsExpected` (existing reason) | Every selected cluster rendered. |
-| `False` | `OverridePolicyNotFound` | A listed policy does not exist. Takes precedence, since it affects every cluster. |
-| `False` | `RenderFailed` | One or more clusters failed to render. |
-
-For `RenderFailed`, the message gives the failed count and the total, then the first five
-failed clusters sorted by name, each with its `RenderError`:
-
-```yaml
-- type: OverridesRendered
-  status: "False"
-  reason: RenderFailed
-  message: '1 of 3 clusters failed: cluster-c (policy gpu-pool, manifest 0, override 0, patch 0: add operation does not apply: doc is missing path "/spec/template/spec/nodeSelector/pool")'
-```
-
-This answers "is anything failing?" from the MWRS alone, as asked on [#198][issue-198]. The
-condition exists only while the controller renders overrides for the MWRS. It is not set on
-an MWRS that lists no policies, so the status of existing MWRS does not change on upgrade. It
-is removed when `spec.overridePolicies` becomes empty or the feature gate is turned off, so a
-stale `False` cannot outlive what it describes.
+Report the affected clusters and reasons within the
+[existing condition message bound][ocm-condition-message]. If both a render failure and
+a discovery wait occur, `OverridesRendered` reports `RenderFailed` and `PlacementRolledOut`
+still identifies the discovery wait when it blocks selection. Use `ManifestworkApplied`
+with reason `NotAsExpected` for failures and `Processing` for discovery waits alone.
+Preserve Placement verification and the existing status aggregation. For a selected
+Work, a failed render or a mismatched spec cannot count toward rollout completion.
+A current Work must still satisfy the rollout strategy for its observed generation.
 
 #### Interaction with rollback and rollout plugins
 
-Two implementable proposals change the same reconcile: [MWRS rollback][enh-229] and
-[MWRS rollout plugins][enh-231]. Neither is implemented at the time of writing, so this
-states how the pieces have to fit, not what the code does.
+In combination with [MWRS rollback][enh-229], revisions still identify templates. A
+policy edit updates the Work using the same rollout path and does not create a revision.
+An abort targets Works on the aborted revision, renders the stable template with current
+policies, and writes the spec and stable revision identifier together. When that render
+or write fails, keep the existing Work and report the failure. To undo a policy edit, change
+the policy itself. A render failure never appears in `ClustersTimeOut`. Using render
+failures as a separate abort trigger is [open question 11](#open-questions).
 
-- **A revision is a template revision.** Rollback identifies a revision by a hash of
-  `.spec.manifestWorkTemplate`. That stays as it is. Editing a policy, or changing
-  `spec.overridePolicies`, creates no revision. The policies are applied, as they are at
-  render time, on top of whichever template revision is being delivered.
-- **Abort goes through `Render`.** Rollback's abort path applies the template stored in a
-  `ControllerRevision` to the affected clusters at once. That is one more place that copies
-  the template, so the single-renderer rule above binds it. Applying the stored template
-  directly would strip every override from those clusters in one step.
-- **Abort does not see a render failure yet.** Both proposals start an abort from clusters
-  that passed `progressDeadline`: 229 when more than `maxFailures` of the current group has,
-  231 when timeout clusters exist. A cluster passed in as `TimeOut` counts toward
-  `maxFailures`, but the rollout handler returns it before it reaches
-  `RolloutResult.ClustersTimeOut` ([rollout.go][sdk-rollout-timeout]), so a check on that
-  list does not see a render failure. A progressive rollout stops, but does not abort. For an
-  abort to cover render failures, the check has to read `RolloutResult.MaxFailureBreach`, or
-  count render failures itself. This is open question 11.
-- **An abort cannot undo a policy edit.** If a render failure does trigger an abort, the
-  abort renders the previous template with the current policies. If the failure came from the new template, that fixes
-  it. If it came from a policy, the same render fails again and those clusters keep the
-  `ManifestWork` they have, as for any render failure. Reverting a policy is done by editing
-  the policy.
-- **Plugins see the rendered work.** The plugin hook `MutateManifestWork()` runs before a
-  `ManifestWork` is applied. Overrides are rendered first, and the plugin receives the
-  rendered object.
+In combination with [MWRS rollout plugins][enh-231], `MutateManifestWork()` receives the
+rendered Work before apply. Work identity and policy provenance remain controller-owned.
+Validation and recognition of a previously applied plugin result belong to that
+integration.
 
 ### Risks and Mitigation
 
@@ -1166,14 +1029,21 @@ states how the pieces have to fit, not what the code does.
   editing it re-renders all of them. This is the point of sharing, but the blast radius is
   real. Mitigated by policies being namespaced, by provenance on each `ManifestWork`, and by
   MWRS rollout strategies applying to the change like any other.
+- **Unconfirmed Hub discovery can pause rollout.** A pending stage waits for Hub discovery
+  rather than applying a payload whose resource matches are unknown. The
+  MWRS reports the unavailable API group version. Rollout can resume when the Hub
+  confirms that version's resources or its absence.
+- **An unobserved Work can hold a rollout slot.** A disconnected agent can keep a stage
+  pending until it observes the Work's generation. The `PlacementRolledOut` message
+  identifies the Placement and cluster awaiting observation.
 - **A platform policy is not listed.** Policies apply only where they are listed, so an MWRS
   author can forget one. This is the cost of a declarative spec. Teams that need policies
   added or enforced automatically can use Kubernetes admission (for example a
   `MutatingAdmissionPolicy`) or their GitOps tooling until OCM support is decided in open
   question 8.
-- **Silent data loss through replacement.** The reason `atomicValues` defaults to `Reject`.
-  Replacing a container list and losing a sidecar, or a `nodeSelector` and losing its other
-  keys, is the kind of failure that is discovered in production.
+- **Replacement can remove existing fields.** Strategic merge rejects changes that would
+  replace an existing non-empty atomic value. JSON Merge Patch replaces an array in full.
+  A patch that sets `containers` must include every container that needs to stay.
 - **One strategic merge patch, two results.** A custom resource that embeds a structure a
   built-in also has can merge it differently, because the two types go through different
   engines. Mitigated by defining what each engine promises, listing the known differences
@@ -1208,9 +1078,10 @@ states how the pieces have to fit, not what the code does.
       reporting channel that does not exist in `work` today, plus a refresh and
       garbage-collection story. That is arguably its own enhancement.
 
-   Settled on [#198][issue-198] (2026-11-06): **alpha ships (a)** — built-in types plus
-   custom resources with an explicitly registered `ResourceOverrideSchema` — and **(c) gates
-   beta graduation rather than existence**.
+   The [November 6 discussion][issue-198-schema-source] agreed on explicit registration
+   in alpha and deferred automatic collection. Alpha requires registration for custom
+   resources without a Hub CRD schema. When a Hub CRD schema is available, the proposal
+   uses it for strategic merge directly. Option (c) gates beta graduation.
 
    The disagreement was about sequencing, not destination. @kahirokunn's objection was that
    manual registration is a poor first experience and does not handle clusters whose schemas
@@ -1252,12 +1123,10 @@ states how the pieces have to fit, not what the code does.
    were in an earlier draft and were removed. See
    [Why explicit references](#why-explicit-references).
 
-6. **Should policies be namespaced or cluster-scoped?** Proposed: **namespaced**, as
-   suggested on [#198][issue-198] with no objection raised. Waiting for approver
-   confirmation before this is marked resolved.
-   - Authorisation follows the namespace that already governs the MWRS: anyone who can
-     create an MWRS there can see and reference the policies that may change it, and nobody
-     outside the namespace can change its payload.
+6. **Should policies be namespaced or cluster-scoped?** The proposed alpha API is
+   **namespaced**, as suggested on [#198][issue-198].
+   - References resolve within the MWRS namespace. [RBAC](#rbac) controls who can see or
+     edit the policies that shape its payload.
    - It matches `placementRefs`, which also name objects in the MWRS namespace.
    - The cost: a platform team wanting a fleet-wide override creates one policy per
      namespace. A cluster-scoped kind can be added later without changing this one, if field
@@ -1299,107 +1168,86 @@ states how the pieces have to fit, not what the code does.
     failing anywhere?" answered on the policy itself, that takes a per-policy reconcile and a
     stored result, designed together.
 
-11. **Should a render failure trigger an automatic abort?** As written, the abort checks in
-    [229][enh-229] and [231][enh-231] read clusters past `progressDeadline`, and a render
-    failure never appears there (see
+11. **Should a render failure trigger an automatic abort?** Render failures are separate
+    from the workload failures used by [229][enh-229] and [231][enh-231] (see
     [Interaction with rollback and rollout plugins](#interaction-with-rollback-and-rollout-plugins)).
-    Proposed: yes, by keying the abort on `MaxFailureBreach`, so a render failure aborts the
-    same way a failing workload does. To be settled with the owners of 229 and 231, since
-    it changes their check rather than this proposal's.
+    Any future abort rule needs to link the failure to a cluster being moved to an active
+    template revision and verify that the previous template renders with the current policies
+    for the affected clusters. `MaxFailureBreach` alone does not establish either condition.
+    The owners of 229 and 231 will decide this interaction in a separate design.
 
 ### Test Plan
 
-**Unit tests** on the renderer, which is pure and the natural place for most coverage:
-each patch type; ordering across the `overridePolicies` list, overrides and patches,
-including that reordering the list changes which policy wins a conflict; wildcard and non-matching
-resource selectors; an unresolvable manifest whose group a selector names, asserting a failure
-that names the manifest, one whose group no selector names, asserting it is left unpatched,
-and a selector naming a type the template does not contain, asserting no failure; cluster
-selectors that match, do not match, are empty, and are omitted, asserting that the last two
-both match every cluster; the identity invariant; JSON Patch `add` under a missing parent and
-`remove` of a missing path, asserting errors; rejection of a discarded atomic list, map and
-struct, the explicit `Replace` opt-in, and an atomic value set where the manifest has none or
-an empty one, asserting it is allowed under `Reject`; composite
-`x-kubernetes-list-map-keys`; `ResourceOverrideSchema` overlay precedence over the CRD schema;
-two schemas sharing a uniqueness key, asserting that the render fails naming both rather than
-picking one, and that a second schema differing only in `spec.version` is accepted; an overlay
-carrying the legacy `x-kubernetes-patch-strategy` pair, asserting a validation error that
-names the structural equivalent rather than a silently atomic list; a managed-cluster-only
-type whose registered schema omits a list the patch touches, asserting that the deduced
-fallback makes it atomic and that `atomicValues: Reject` therefore fails with the path named,
-rather than replacing the list; determinism, by rendering
-twice and comparing bytes. [ocm#1792][ocm-1792] already carries this suite for the agreed
-subset.
+**Renderer unit tests**
 
-Four cases deserve naming because they guard against silent divergence rather than an
-outright bug. **Deletion parity**: the same strategic merge patch using `null` and
-`$patch: delete` is applied to a built-in and to a custom resource, and the two results must
-agree — this is the gap between `strategicpatch` and typed merge described above. **JSON
-Patch body shape**: a policy whose `patch` is a JSON array round-trips through the CRD
-schema, which is what `apiextensionsv1.JSON` buys over `runtime.RawExtension`. **Documented
-divergence**: each row of the table under [Patch application](#patch-application) is applied
-to a built-in and to a custom resource, and both results are asserted, so a change in either
-engine shows up as a test failure and not as a changed payload. **`null` round trip**: a
-policy whose patch contains a `null` is created, then updated by client-side apply, by
-server-side apply and by replace, recording which write paths keep the `null`.
+- Apply all three patch types, ordered policies and selectors, including wildcard,
+  omitted and non-matching selectors. Reordering policies changes the winning value.
+  Rendering the same template twice with a JSON Patch append produces the same payload.
+- Test the [documented merge behavior](#patch-application), including `null`, `$patch: delete`,
+  composite list keys, overlay precedence, unresolved kinds and conflicts in either mapping
+  direction. Strategic merge rejects replacement of non-empty atomic values. Cover absent,
+  empty and unchanged values and supported explicit deletions. Verify that `JSONMergePatch`
+  replaces the `tolerations` list and JSON Patch `replace` replaces an existing atomic map.
+  A type with no selector in its group is left alone.
+- Check the JSON Patch edge cases and render limits. In particular, a missing member
+  cannot match a test for `null`, and copies shared across manifests cannot exceed the
+  budget or hide an oversized intermediate Work. Reject identity changes and invalid
+  embedded metadata.
 
-**Integration tests** on the controller: that a policy change re-renders existing
-`ManifestWork`s; that the two drift-detection sites agree with the rendered object, so no
-churn occurs — a regression test for the failure mode described above; that a render failure
-leaves that cluster's `ManifestWork` unchanged and does not change the payload rendered for
-any other cluster; that under `All` the other clusters still receive the new payload; that
-under `Progressive` a render-failed cluster counts toward `maxFailures` at once, does not hold
-a `maxConcurrency` slot, and with the default `maxFailures` stops the rollout from reaching
-further clusters; that a render whose result exceeds the manifest limit fails for that
-cluster with the size in the message, and no `ManifestWork` update is sent; that a selected cluster with no `ManagedCluster` fails to render instead of
-rendering without labels; that
-`ManagedCluster` label changes re-render; that creating, editing and deleting a
-`ResourceOverrideSchema` re-renders the `ManifestWork`s whose merge result it changes; that
-a hub CRD whose list changes from `map` to `atomic` re-renders the affected MWRS and fails
-under `atomicValues: Reject`, while a change to an unrelated CRD enqueues nothing; that
-a hub CRD becoming `Established` retries a JSON Patch render that failed on an unresolvable
-type, and deleting it re-renders the MWRS; that
-an MWRS is patched only by the policies it lists, while a sibling MWRS in the same
-namespace that does not list the policy renders the plain template; that removing a reference
-re-renders without that policy; that the `override-policies` annotation lists the applied
-policies in order and is removed when none apply; that removing a policy whose fields a later
-policy already overrode, so that the rendered spec is unchanged, still updates the annotation
-— a regression test for the comparison rule under [Observability](#observability); that
-`OverridesRendered` is `False` with `RenderFailed` when one cluster fails and `True` again
-once it renders, that `ManifestworkApplied` is `NotAsExpected` meanwhile, and that the
-condition is removed when the list is emptied; that a missing referenced policy sets
-`OverridePolicyNotFound`, leaves the existing `ManifestWork`s unchanged, still deletes the
-work of a cluster the placement dropped, creates none for a newly selected cluster, and
-reports `PlacementRolledOut` as `Progressing`.
+**Hub controller and API integration tests**
 
-**API and webhook tests**: the API server rejects duplicate names in `overridePolicies`, from
-the list-map marker and with no webhook involved, and a name that does not exist yet is
-accepted. With the `ManifestOverridePolicy` gate off, the validating webhook
-rejects a create with entries and an update that adds one, and allows an update that keeps or
-removes entries. A `ResourceOverrideSchema` whose `target` has only `group` and `resource`,
-as in the example, is accepted. The policy webhook rejects a `JSONPatch` body that is not an
-array of operations, a merge or strategic merge body that is not an object, a
-`clusterSelector` that does not parse, and a patch body over 64 KiB; the API server rejects a
-list over its `MaxItems` bound.
+- **Inputs and writes.** Editing a policy, cluster label or relevant schema causes a new
+  render. An MWRS applies only its listed policies. A second reconcile with the same
+  desired Work performs no write, including after the API defaults the live spec. A
+  provenance-only change leaves the Work spec and generation alone. Reconcile an edit to
+  an embedded manifest back to the rendered spec, while retaining a label that another
+  writer adds to the Work object during a write conflict. Explicit `null` in embedded
+  manifests survives `Update`, a subsequent read, and the next reconcile.
+- **Failures and cleanup.** A missing policy, missing cluster or invalid patch leaves
+  the selected cluster's Work unchanged. An API write rejection reports an apply error
+  separately. `All` updates other successful clusters. Removing a Placement reference
+  and MWRS deletion still use the existing cleanup path. A later successful reconcile
+  clears the failure.
+- **Stage order.** Cover failure budgets of zero and one, mandatory groups in both
+  progressive strategies, and failure of a cluster whose previous Work is still in
+  flight. With a concurrency limit of one, a Work written but not yet observed by the
+  agent occupies a slot even if the informer is stale. Selection resumes after the Work
+  is observed and satisfies the configured rollout rules.
+- **Discovery and schema changes.** A relevant CRD, `APIService` or registration mapping
+  change requeues the affected MWRS. A schema-only change uses the same group lookup. If a
+  registration changes groups, both groups are checked and each matching MWRS is queued
+  once. An unchanged result produces no Work write. For a built-in API that the Hub does
+  not serve, verify that a selected manifest needs an explicit mapping registration and
+  that strategic merge still uses the Go type. A discovery failure for one group/version
+  blocks fallback for that group/version and leaves unrelated mappings usable. A progressive
+  stage reports the blocking cluster, waits without spending its failure budget and resumes
+  after refresh. Cover a discovery wait and a render failure in the same reconcile.
+- **API and gate.** Verify the admission bounds and duplicate policy rejection. Server-side
+  apply can reorder the list as one field. Round-trip policy patches containing `null`
+  through create, replace and patch. Disabling the gate or removing the last reference
+  restores the plain payload in rollout order and clears provenance. An unsupported
+  driver reports the condition and leaves existing Works alone.
 
-**E2E tests**: a `ManifestWorkReplicaSet` plus a `ManifestOverridePolicy` producing different
-payloads on two managed clusters, including a custom resource patched with a registered
-`ResourceOverrideSchema`.
+**E2E**: Distribute different payloads to two managed clusters from one MWRS. Include a
+custom resource that uses a registered schema.
 
-**Scale**: measure hub memory and reconcile latency with the `ManagedCluster` informer at
-realistic fleet size, with and without the informer `transform`, before graduation.
+**Scale**: Measure hub memory, reconcile time and the API read cost of progressive rolls
+at realistic fleet size before graduation.
 
 ### Graduation Criteria
 
 #### Alpha
 
-- `ManifestOverridePolicy` served at `v1alpha1` behind the `ManifestOverridePolicy` feature
-  gate, off by default (see [Feature gate](#feature-gate)).
+- `ManifestOverridePolicy` served at `v1alpha1`, with rendering behind the
+  `ManifestOverridePolicy` feature gate, off by default, on hubs using the `kube` Work driver
+  (see [Feature gate](#feature-gate)).
 - Renderer used by every MWRS site that copies the template; unit and integration tests above
-  passing.
-- Per-cluster failure reporting and provenance implemented.
-- `ResourceOverrideSchema` and custom-resource strategic merge implemented, backed by
-  explicitly registered schemas (open question 1, option a).
+  passing with this feature enabled by itself. Combined-feature tests apply to the
+  corresponding integration.
+- Per-cluster failure reporting, provenance, opt-in rollout handling and Work updates
+  implemented.
+- `ResourceOverrideSchema` and custom-resource strategic merge implemented, using Hub CRD
+  schemas and explicitly registered schemas.
 
 #### Beta
 
@@ -1419,23 +1267,17 @@ realistic fleet size, with and without the informer `transform`, before graduati
 
 ### Upgrade / Downgrade Strategy
 
-Both new resources are optional, and the change to an existing API — one optional field on
-`ManifestWorkReplicaSetSpec` — keeps today's behaviour when it is unset: an MWRS with no
-`overridePolicies` renders the plain template. Nothing changes on upgrade until a user lists
-a policy on an MWRS.
+The feature starts off on upgrade. Enabling it affects only MWRS with explicit policy
+references. Removing the last reference or disabling the gate restores the plain
+template through the rollout strategy and can change workloads across the fleet. An older
+controller can still restore the plain template, but it does not clear the provenance
+annotation left by the newer controller.
 
-On downgrade, or if the feature gate is turned off, rendering reverts to the plain template;
-the next reconcile rewrites each `ManifestWork` back to the un-overridden payload, which is a
-real workload change and must be documented. With the gate off, the same reconcile removes
-the `override-policies` annotation and the `OverridesRendered` condition. A downgrade to a
-release without the feature leaves the annotation on existing `ManifestWork`s, because the
-older controller does not know the key; it is stale but harmless. Removing the references
-before downgrading produces the same result through the normal reconcile path, with rollout
-strategies applied, and is the recommended procedure.
-
-Downgrade also drops `overridePolicies` from stored objects, so
-re-enabling the feature after a downgrade does not bring the references back. Users must
-re-apply them, which is one more reason to remove them deliberately first.
+A controller-only downgrade retains the references while the installed CRD still declares
+`overridePolicies`. With an older CRD schema, reading through that schema can hide the
+field without changing the [stored bytes][crd-storage-decoder]. A write under that schema
+can drop the field, including a persisted status write. If the references survive, they
+take effect again when the schema and controller serve the feature.
 
 ### Version Skew Strategy
 
@@ -1443,6 +1285,18 @@ Rendering happens entirely on the hub, and the agent receives an ordinary `Manif
 `n-2` klusterlet that knows nothing about this feature is unaffected. Option (c) in open
 question 1, which gates beta, will introduce a genuine hub/agent contract and will need its
 own skew analysis.
+
+Alpha supports the `kube` Work driver, including hosted mode. The
+[MWRS builder][ocm-work-names] relies on the Kubernetes API to assign Work names. The
+[CloudEvents driver][sdk-cloudevents-work-create] requires an explicit name, and the
+[event-based Work proposal][enh-224] gives the source responsibility for message versions.
+Supporting that driver needs its own Work identity and observation design.
+
+Built-in strategic merge follows the Hub's compiled Kubernetes patch metadata. A managed
+cluster may serve a field that the Hub's Go type does not know. If strategic merge needs
+metadata for that field and cannot find it, rendering fails with the field path.
+For a resource with a known mapping, JSON Patch and JSON Merge Patch remain available
+because they work on JSON without those Go types.
 
 ## Implementation History
 
@@ -1462,6 +1316,8 @@ own skew analysis.
   `apiextensionsv1.JSON` so JSON Patch arrays pass CRD validation. Deletion-semantics
   divergence between `strategicpatch` and typed merge identified and specified away. A
   `ResourceOverrideSchema` watch added to the controller wiring.
+- 2026-11-06: [explicit registration agreed for alpha][issue-198-schema-source], with
+  automatic schema collection deferred.
 - 2026-11-11: `ResourceOverrideSchema` uniqueness defined; structural list markers required;
   effective-schema resolution defined for types the hub does not have; `overrideMode` opt-out
   added.
@@ -1486,8 +1342,8 @@ own skew analysis.
   - Statements about current code corrected: the controller's informers, the gate-off
     webhook, `resourceMatch`, and what `ManifestWorkEqual` compares. The `override-policies`
     annotation is compared exactly.
-  - A render failure is reported to the rollout as `TimeOut`, and its effect under each
-    rollout strategy is stated. A missing policy and a missing `ManagedCluster` use the same
+  - An earlier draft reported a render failure to the rollout as `TimeOut`.
+    A missing policy and a missing `ManagedCluster` used the same
     path.
   - `ResourceOverrideSchema.spec.target` gets a group/resource-only type. The `atomicLists`
     field becomes `atomicValues` and covers atomic maps and structs. The unresolvable-type
@@ -1501,6 +1357,11 @@ own skew analysis.
     abort becomes open question 11.
 - 2026-11-27: `priority` removed, per @everpeace and @kahirokunn. Policies apply in the order
   `spec.overridePolicies` lists them.
+- 2026-11-30: specified Work updates, bounded patch execution, and discovery
+  handling. The opt-in rollout path accounts for render failures separately from
+  workload timeouts.
+- 2026-12-01: switched existing Work writes on the override path to Kubernetes `Update`,
+  removed `atomicValues`, and used the same group lookup for mapping and schema changes.
 
 ## Drawbacks
 
@@ -1592,6 +1453,7 @@ feature gate is enabled by default.
 - [Kustomize custom OpenAPI schema][kustomize-openapi]
 
 [issue-198]: https://github.com/open-cluster-management-io/enhancements/issues/198
+[issue-198-schema-source]: https://github.com/open-cluster-management-io/enhancements/issues/198#issuecomment-6686426405
 [pr-202]: https://github.com/open-cluster-management-io/enhancements/pull/202
 [pr-202-everpeace]: https://github.com/open-cluster-management-io/enhancements/pull/202#issuecomment-6863619311
 [pr-202-kahirokunn]: https://github.com/open-cluster-management-io/enhancements/pull/202#issuecomment-7042250849
@@ -1600,8 +1462,18 @@ feature gate is enabled by default.
 [pr-155]: https://github.com/open-cluster-management-io/enhancements/pull/155
 [ocm-1175]: https://github.com/open-cluster-management-io/ocm/issues/1175
 [ocm-1792]: https://github.com/open-cluster-management-io/ocm/pull/1792
+[enh-224]: ../224-event-based-manifestwork/README.md
 [enh-229]: ../229-manifestworkreplicaset-rollback/README.md
-[ocm-manifest-limit]: https://github.com/open-cluster-management-io/ocm/blob/3ee15b8960998361a429c399337d33327bad33f1/pkg/work/webhook/common/validator.go#L19
-[sdk-rollout-timeout]: https://github.com/open-cluster-management-io/sdk-go/blob/1cf5ae6e53dc5cef2d7ccdb6d01a5c3b4eae46d3/pkg/apis/cluster/v1alpha1/rollout.go#L484
 [enh-231]: ../231-manifestworkreplicaset-rollout-plugin/README.md
-[kustomize-openapi]: https://github.com/kubernetes-sigs/kustomize/blob/master/examples/customOpenAPIschema.md
+[ocm-manifest-limit]: https://github.com/open-cluster-management-io/ocm/blob/0375f8745966ad0030d83dbd3e24226e621ad1f4/pkg/work/webhook/common/validator.go#L19-L60
+[ocm-work-names]: https://github.com/open-cluster-management-io/ocm/blob/0375f8745966ad0030d83dbd3e24226e621ad1f4/pkg/work/hub/controllers/manifestworkreplicasetcontroller/manifestworkreplicaset_deploy_reconcile.go#L529-L543
+[ocm-condition-message]: https://github.com/open-cluster-management-io/ocm/blob/0375f8745966ad0030d83dbd3e24226e621ad1f4/pkg/work/hub/controllers/manifestworkreplicasetcontroller/manifestworkreplicaset_deploy_reconcile.go#L458-L485
+[apiserver-json-merge-patch]: https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/patch.go#L415-L428
+[json-patch-v4-pruning]: https://github.com/evanphx/json-patch/blob/v4.13.0/merge.go#L9-L86
+[crd-storage-decoder]: https://github.com/kubernetes/kubernetes/blob/v1.36.0/staging/src/k8s.io/apiextensions-apiserver/pkg/apiserver/customresource_handler.go#L1275-L1309
+[crd-embedded-metadata]: https://github.com/kubernetes/apiextensions-apiserver/blob/v0.36.0/pkg/apiserver/schema/objectmeta/coerce.go#L54-L89
+[crd-embedded-validation]: https://github.com/kubernetes/apiextensions-apiserver/blob/v0.36.0/pkg/apiserver/schema/objectmeta/validation.go#L78-L115
+[sdk-rollout-soak]: https://github.com/open-cluster-management-io/sdk-go/blob/67d049d71d46b01eaf51332ae365378a0a88a42b/pkg/apis/cluster/v1alpha1/rollout.go#L470-L483
+[sdk-work-comparison]: https://github.com/open-cluster-management-io/ocm/blob/0375f8745966ad0030d83dbd3e24226e621ad1f4/vendor/open-cluster-management.io/sdk-go/pkg/apis/work/v1/applier/workapplier.go#L142-L185
+[sdk-cloudevents-work-create]: https://github.com/open-cluster-management-io/sdk-go/blob/v1.4.0/pkg/cloudevents/clients/work/source/client/manifestwork.go#L89-L128
+[kustomize-openapi]: https://github.com/kubernetes-sigs/kustomize/blob/fd486c1f231f4b51ee67dc9d15e54311f9c5f3a3/examples/customOpenAPIschema.md

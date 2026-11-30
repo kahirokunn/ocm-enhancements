@@ -9,7 +9,7 @@ reviewers:
 approvers:
   - "@kahirokunn"
 creation-date: 2026-11-02
-last-updated: 2026-11-27
+last-updated: 2026-12-01
 status: provisional
 see-also:
   - "/enhancements/sig-architecture/35-work-placement"
