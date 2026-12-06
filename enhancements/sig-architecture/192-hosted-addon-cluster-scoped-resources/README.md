@@ -422,10 +422,10 @@ An AlreadyExists response requires another read and the same ownership check. A 
 will not gain a Work owner reference or be recorded as owned by this Work.
 
 For an existing owned resource, the work agent will check the live owner before each write and use
-the UID and resourceVersion from that read as concurrency checks. A stale resourceVersion is
-rejected with 409 Conflict. A replaced object with a different UID is rejected with 422 Invalid,
-because `metadata.uid` is immutable. Both responses require a fresh read and the same ownership
-check. Neither authorizes an unconditional retry. These checks remain local to the agent.
+the UID and resourceVersion from that read as concurrency checks. A stale read, including one
+taken before the object was replaced, is rejected with 409 Conflict. A wrong UID with a current
+resourceVersion is rejected with 422 Invalid. Either response requires a fresh read and the same
+ownership check. Neither authorizes an unconditional retry. These checks remain local to the agent.
 
 Once ownership is established, the Work will use:
 
