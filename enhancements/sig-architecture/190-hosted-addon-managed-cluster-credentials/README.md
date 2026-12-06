@@ -249,6 +249,9 @@ The instance ID will be the first 20 hexadecimal characters of a domain-separate
 of the ManagedClusterAddOn namespace and name. The human-readable addon prefix will be sanitized
 and truncated so the complete namespace is no longer than 63 characters.
 
+This proposal is implemented after 192 and 191. See the
+[implementation order](../192-hosted-addon-cluster-scoped-resources/README.md#implementation-order).
+
 ManagedClusterAddOn status.hostingNamespace will publish the resolved namespace. The credential
 request, credential Secret, hosted workload, hub kubeconfig Secret, and hosted addon Lease will use
 that same runtime namespace. Credential provisioning will not fall back to the legacy shared

@@ -324,9 +324,10 @@ metadata:
 
 Namespace claims will use the ownership checks defined in
 [192-hosted-addon-cluster-scoped-resources](../192-hosted-addon-cluster-scoped-resources/README.md#required-work-support),
-including its required Work API and work-agent changes. This behavior is required even when
-`HostedClusterScopedResourcesEnabled` is false; that option controls the addon's other
-cluster-scoped manifests.
+including its required Work API and work-agent changes. Those changes land first. See the
+[implementation order](../192-hosted-addon-cluster-scoped-resources/README.md#implementation-order).
+This behavior is required even when `HostedClusterScopedResourcesEnabled` is false; that option
+controls the addon's other cluster-scoped manifests.
 
 The framework will first use a read-only Work to confirm agent support. Once support is confirmed,
 the claim Work will use SSA with `force: true` and the expected addon owner. The work agent will

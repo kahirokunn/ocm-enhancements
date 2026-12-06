@@ -379,6 +379,24 @@ The work agent will enforce that owner before applying a manifest, adding Work o
 deleting a resource. It will retain the expected owner in AppliedManifestWork so finalization can
 continue after the hub-side Work disappears.
 
+Proposed shape. Field names and validation will be settled in the API pull request.
+
+```yaml
+# ManifestWork.spec.manifestConfigs[]
+- resourceIdentifier:
+    group: rbac.authorization.k8s.io
+    resource: clusterroles
+    name: example-addon
+  expectedOwner:
+    annotationKey: addon.open-cluster-management.io/hosting-addon
+    value: <target-managed-cluster>/<addon-name>
+```
+
+- `expectedOwner` is optional. When it is unset, the agent keeps today's behavior.
+- When it is set, `resourceIdentifier` must name exactly one object.
+- The agent copies `expectedOwner` into AppliedManifestWork so finalization works after the Work
+  is deleted.
+
 Before enabling writes in a claim Work, the framework will submit it as `ReadOnly` with
 `SelectivelyOrphan`. A supporting agent will report `HostingResourceClaimSupported=True` for that
 Work generation without changing any resource. The framework will then select the steady-state SSA
@@ -404,8 +422,10 @@ An AlreadyExists response requires another read and the same ownership check. A 
 will not gain a Work owner reference or be recorded as owned by this Work.
 
 For an existing owned resource, the work agent will check the live owner before each write and use
-the UID and resourceVersion from that read as concurrency checks. A conflict requires a fresh read;
-it will not authorize an unconditional retry. These checks remain local to the agent.
+the UID and resourceVersion from that read as concurrency checks. A stale resourceVersion is
+rejected with 409 Conflict. A replaced object with a different UID is rejected with 422 Invalid,
+because `metadata.uid` is immutable. Both responses require a fresh read and the same ownership
+check. Neither authorizes an unconditional retry. These checks remain local to the agent.
 
 Once ownership is established, the Work will use:
 
@@ -460,7 +480,7 @@ AppliedManifestWork and read each live resource:
 
 Owner-reference changes will use the live object's concurrency checks. Resource deletion will use
 the tracked UID as a precondition, so a replacement at the same name cannot be removed after a
-stale read. A conflict requires another read and the same checks.
+stale read. A 409 Conflict or 422 Invalid response requires another read and the same checks.
 
 Finalization will only clean up tracked resources. It can do so even when the desired update was
 invalid or never reached `Applied=True`, and will never create a missing object. A restart repeats
@@ -536,6 +556,19 @@ The ownership annotation will not protect against a principal that can directly 
 cluster-scoped object. Such a principal is already inside the cluster-administrator trust boundary.
 Audit policy should cover writes to the protected cluster-scoped kinds and to `ManifestWork` and
 `AppliedManifestWork` resources.
+
+### Implementation order
+
+The three hosted addon proposals depend on each other and will land in this order:
+
+1. This proposal: the Work API ownership declaration and the work-agent checks, then the
+   framework claim Works that use them.
+2. [191-hosted-addon-runtime-namespace](../191-hosted-addon-runtime-namespace/README.md): its
+   namespace claim uses the ownership checks above.
+3. [190-hosted-addon-managed-cluster-credentials](../190-hosted-addon-managed-cluster-credentials/README.md):
+   it writes the credential Secret into the 191 runtime namespace.
+
+Each step is off by default, so each can ship in a separate release.
 
 ### Test Plan
 
