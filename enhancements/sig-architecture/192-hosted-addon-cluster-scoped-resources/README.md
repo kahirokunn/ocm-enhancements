@@ -23,10 +23,10 @@ instance will be installed once by a prerequisite addon running in Default mode 
 cluster. A resource that belongs to one hosted instance will have a deterministic, instance-specific
 name and will be managed by a claim Work before any namespaced runtime resources are delivered.
 
-For each claim, the work agent will create an absent resource, reconcile a resource owned by the
-same addon instance, or report a conflict without changing a foreign resource. The addon will
-control the fields declared in its manifest through server-side apply with `force: true`. Other
-controllers may manage fields outside that declaration under Kubernetes' normal merge rules.
+For addon-supplied manifests, the work agent will create an absent resource, reconcile a resource
+owned by the same addon instance, or report a conflict without changing a foreign resource. The
+addon will control the fields declared in its manifest through server-side apply with `force: true`.
+Other controllers may manage fields outside that declaration under Kubernetes' normal merge rules.
 Deletion will use the same live ownership check and will never create a missing resource. This
 requires additional Work API and work-agent support for ownership checks during apply and cleanup.
 
@@ -147,8 +147,8 @@ so adding or removing one managed cluster cannot change another instance's acces
 
 #### Hub administrator encountering an existing object
 
-I want an addon to report a conflict before it changes an unannotated or differently owned
-cluster-scoped object, even when that object's content happens to look compatible.
+I want an addon to report a conflict if the `ClusterRole` it supplies already exists without an
+owner annotation or belongs to another instance, even when its rules match the manifest.
 
 #### Operator not selecting the feature
 
@@ -165,8 +165,8 @@ server-side apply field manager. The ownership annotation will still contain the
 alone.
 
 **An identical pre-existing object could be rejected.** Comparing content does not prove ownership.
-An unannotated resource or one annotated for another instance will be left unchanged, even if its
-content matches the manifest.
+For addon-supplied manifests, an unannotated resource or one annotated for another instance will
+be left unchanged, even if its content matches the manifest.
 
 **Claim reconciliation adds time before first deployment.** The runtime will wait for a round trip in
 which the work agent applies each claim and reports its result. This delay is bounded by normal
@@ -368,8 +368,7 @@ metadata:
 The namespace of a `ManagedClusterAddOn` is the target managed cluster name, so the annotation value
 identifies the complete addon instance. The framework will set this key when it is absent or already
 matches. A nonempty chart-supplied value for another instance will be rejected before a Work is
-created. An annotation matching another instance, or no annotation on the live object, will mean
-that the live object is foreign.
+created. A different annotation value on the live object will identify a conflict.
 
 ### Required Work support
 
@@ -394,6 +393,10 @@ Proposed shape. Field names and validation will be settled in the API pull reque
 
 - `expectedOwner` is optional. When it is unset, the agent keeps today's behavior.
 - When it is set, `resourceIdentifier` must name exactly one object.
+- The declaration must distinguish the framework-generated runtime Namespace claim in
+  [KEP 191](../191-hosted-addon-runtime-namespace/README.md#4-claim-before-runtime) from
+  addon-supplied manifests. Only that claim can adopt an unannotated Namespace at the name
+  generated for the expected addon instance.
 - The agent copies `expectedOwner` into AppliedManifestWork so finalization works after the Work
   is deleted.
 
@@ -409,13 +412,15 @@ AppliedManifestWork resource tracking remains in use.
 
 ### Reconciliation
 
-Each reconcile will read the live resource and make one decision:
+For a writable claim, the agent will read the live resource and use the following rules.
 
 | Live resource | Action |
 |---|---|
 | Absent | Create it with the expected owner annotation and the owner reference required by the Work's deletion policy. |
 | Owner matches this addon instance | Ensure Work ownership and apply the addon's desired fields. |
-| Owner is missing or belongs to another instance | Leave it unchanged and report `HostingResourceConflict`. |
+| Owner annotation is absent on the generated runtime Namespace claimed by KEP 191 | Claim it for this instance using the UID and resourceVersion just read, then reconcile it as owned. |
+| Owner annotation is absent on an addon-supplied resource | Leave it unchanged and report `HostingResourceConflict`. |
+| Owner annotation is present with a different value | Leave it unchanged and report `HostingResourceConflict`. |
 
 Creation will use a create request so an object appearing at the same name cannot be overwritten.
 An AlreadyExists response requires another read and the same ownership check. A foreign resource
@@ -461,7 +466,7 @@ If an instance already has runtime Works and a later claim revision is pending o
 runtime Works will remain unchanged. The framework will withhold the new runtime revision and
 report the blocked claim through `HostingManifestApplied`.
 
-A missing or different owner will use `HostingResourceConflict`, with the resource identity and
+A rejected ownership check will report `HostingResourceConflict` with the resource identity and
 expected and observed owners in the message. Invalid desired manifests and other API failures will
 retain the general apply-failure reason. Changes by another manager to the addon's declared fields
 will be reconciled, rather than reported as ownership conflicts.
@@ -482,10 +487,10 @@ Owner-reference changes will use the live object's concurrency checks. Resource 
 the tracked UID as a precondition, so a replacement at the same name cannot be removed after a
 stale read. A 409 Conflict or 422 Invalid response requires another read and the same checks.
 
-Finalization will only clean up tracked resources. It can do so even when the desired update was
-invalid or never reached `Applied=True`, and will never create a missing object. A restart repeats
-the same checks. The finalizer will remain until every tracked resource has been removed, preserved
-under the orphan policy, or found absent.
+Finalization will only clean up tracked resources, even when the desired update was invalid or
+never reached `Applied=True`. It will never create a missing object or adopt an unannotated Namespace.
+A restart repeats the same checks. The finalizer will remain until every tracked resource has
+been removed, preserved under the orphan policy, or found absent.
 
 The addon manager will keep its cleanup finalizer until the protected Works are gone. The absence
 of the target ManagedCluster will not bypass cross-namespace cleanup.
@@ -504,7 +509,7 @@ The proposed reasons will be:
 | Reason | Meaning |
 |---|---|
 | `HostingResourceClaimsPending` | Agent support or a current-generation claim apply result is still pending. |
-| `HostingResourceConflict` | A live object is unannotated or belongs to another instance. |
+| `HostingResourceConflict` | The live owner differs from the expected instance, or an addon-supplied manifest targets an object without the owner annotation. |
 | existing manifest apply failure reason | A claim or runtime Work failed for a reason other than ownership conflict. |
 
 The conflict message will include the Work and manifest identity and will preserve the underlying
@@ -596,8 +601,10 @@ different `ClusterRoleBinding` names and subjects. It will also cover an unannot
 binding, a binding owned by another instance, changes to declared and undeclared fields, and a
 controller restart during apply or deletion. A delete-and-recreate case will replace an object
 between its ownership check and write; a foreign replacement must remain unchanged. An older work
-agent must leave the support-check Work read-only. The generated Namespace will follow the same
-rules whether the cluster-scoped resource option is enabled or disabled.
+agent must leave the support-check Work read-only. Verify that the generated runtime Namespace
+claim can adopt an unannotated Namespace with the cluster-scoped resource option both enabled and
+disabled. Separately, verify that an addon-supplied Namespace claim reports a conflict on an
+unannotated Namespace, just as a `ClusterRoleBinding` claim would.
 
 Deletion coverage will start with an immutable-field update rejected by the API server. Deleting
 the addon must still complete without applying that spec. It will also cover mixed owned, foreign,
@@ -673,7 +680,7 @@ deleting any one owner's Work safe for all other owners.
 
 **Adopt a pre-existing object when its content is identical.** Equality is not ownership. Defaulting,
 admission, and mutable fields make complete comparison difficult, and another actor can change the
-object after comparison. This proposal will require a live matching owner annotation instead.
+object after comparison. Claims for addon-supplied manifests require a live matching owner annotation.
 
 **Apply without checking the owner.** SSA field management cannot distinguish a foreign resource
 from one this addon owns. The live owner check must happen before either applying fields or adding

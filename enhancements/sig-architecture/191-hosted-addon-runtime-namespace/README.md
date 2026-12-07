@@ -37,8 +37,8 @@ for the lifetime of those objects.
   addon agent and its namespaced supporting resources run.
 - **Addon instance identity**: the ordered pair `(managed cluster name, addon name)`, which is the
   identity of one `ManagedClusterAddOn`.
-- **Claim Work**: a separate `ManifestWork` that creates or verifies ownership of the hosting
-  namespace before a runtime Work can be created.
+- **Claim Work**: a separate `ManifestWork` that claims the generated Namespace for the addon
+  instance before a runtime Work can be created.
 - **Runtime Work**: the `ManifestWork` containing the namespaced resources that run the addon agent on
   the hosting cluster.
 
@@ -70,9 +70,8 @@ without requiring an administrator to allocate names.
   namespace on its hosting cluster.
 - Keep the managed installation namespace and `status.namespace` semantics unchanged.
 - Expose the resolved hosting namespace through a dedicated status field and `relatedObjects`.
-- Detect a pre-existing or colliding namespace before any addon runtime object or registration
-  credential can overwrite an object in that namespace.
-- Make namespace acquisition safe when the candidate namespace already belongs to another owner.
+- Allow a dedicated Namespace to be created ahead of time. Block runtime delivery and registration
+  when the generated Namespace carries another instance's ownership annotation.
 - Keep Default-mode behavior and all existing Hosted-mode behavior unchanged unless an addon type
   explicitly opts in before its addon objects are created.
 - Define deletion ordering that does not abandon cross-namespace Works or remove lifecycle finalizers
@@ -123,11 +122,14 @@ default without a migration.
 SHA-256 digest, so an accidental collision is unlikely but not impossible. The framework will not
 rely on probability for correctness. The work agent will check the live owner before applying a
 Namespace, and the framework will wait for that Work's apply result before creating runtime
-resources. A different or missing owner will produce a conflict condition instead of adoption.
+resources. If two instances try to claim the same unannotated Namespace, only one can set the
+annotation at the observed resourceVersion. The other will read the winner's annotation and report
+a conflict.
 
-**A pre-existing namespace can have the generated name.** A namespace with no ownership annotation
-will be treated as foreign. The work agent will not add an annotation or owner reference to it, and
-runtime and registration will remain blocked.
+**Opting in dedicates the generated Namespace to this instance.** An operator can pre-create that
+Namespace and leave the `hosting-addon` annotation unset for the work agent to claim. Anyone who
+can read all Secrets there can also read the addon's credentials. Uninstalling the addon will
+delete the claimed Namespace and its contents, including objects that predate the addon.
 
 **An annotation is not proof against a privileged actor.** An actor that can create or modify
 namespaces can copy an annotation. Kubernetes RBAC remains the authorization boundary. The annotation
@@ -330,21 +332,30 @@ This behavior is required even when `HostedClusterScopedResourcesEnabled` is fal
 controls the addon's other cluster-scoped manifests.
 
 The framework will first use a read-only Work to confirm agent support. Once support is confirmed,
-the claim Work will use SSA with `force: true` and the expected addon owner. The work agent will
-create an absent Namespace, reconcile one owned by this instance, or leave a foreign Namespace
-unchanged. Each write will use a fresh live ownership check and that read's concurrency values.
+the work agent will check the `hosting-addon` annotation on the live Namespace.
+
+| Namespace at the generated name | Writable claim Work behavior |
+|---|---|
+| Absent | Create the Namespace with this instance's annotation. |
+| Exists without the annotation | Set the annotation to this instance's identity and establish Work ownership. |
+| Annotation matches this instance | Reconcile the Namespace using the same Work ownership and SSA rules as for one the agent created. |
+| Annotation has a different value | Leave the Namespace untouched and report a conflict. |
+
+Adoption will use the UID and resourceVersion from the read that found the annotation absent. If
+the Namespace changes before that write, the agent will read it again and repeat the check. Once
+ownership is established, the claim Work will apply the desired fields using SSA with `force: true`.
 
 The framework will create runtime Works only when the Namespace claim has its expected writable
 configuration and reports `Applied=True` and `HostingResourceClaimSupported=True` for the current
 generation. Those results come from the agent that enforces ownership.
 
-A foreign or unannotated Namespace will produce `HostingManifestApplied=False` with reason
+A Namespace annotated for another instance will produce `HostingManifestApplied=False` with reason
 `HostingResourceConflict`. A missing current-generation result will remain pending. Registration
 will also check Namespace ownership directly before writing its Secret or Lease.
 
 The claim Work will remain separate from the runtime Work so namespaced resources cannot be applied
-before the Namespace is ready. While the claim Work is active, the agent may recreate a missing
-Namespace. During finalization it will only clean up tracked resources and will never recreate one.
+before the Namespace is ready. While the claim Work is active and writable, the agent may recreate
+a missing Namespace.
 
 ### 5. Runtime template contract
 
@@ -453,15 +464,20 @@ the hosted agent runs in an unverified namespace.
 
 Deletion will proceed in this order:
 
-1. Stop creating or updating runtime resources.
+1. Stop creating or adopting Namespaces and stop creating or updating runtime resources for the
+   terminating addon. Retain the tracked Namespace UID for cleanup.
 2. If a hosting pre-delete hook is configured, create its Work only after its finalizer is present and
    wait for the hook's terminal result according to the existing hook contract.
 3. If a hook builder no longer returns a hook, delete any stale hook Work and wait for its actual
    disappearance before removing the hook finalizer.
 4. Delete runtime Works and wait for the Works and their remote AppliedManifestWorks to be cleaned up.
-5. Delete the claim Work and wait for its agent-side finalizer. As defined in KEP 192, it will remove
-   the tracked owned Namespace, preserve a foreign Namespace, and treat an absent Namespace as
-   already cleaned up, even if the desired manifest could not be applied.
+5. Delete the claim Work and wait for its agent-side finalizer. For either a created or an adopted
+   Namespace, the agent will delete it only if its UID matches the tracked UID and the live
+   annotation still identifies this instance. The delete request will use the tracked UID and the
+   resourceVersion of that ownership check. A concurrent change requires another read. The agent
+   will preserve a replacement or a Namespace whose annotation is now missing or different, as
+   specified in the [KEP 192 cleanup rules](../192-hosted-addon-cluster-scoped-resources/README.md#deletion).
+   An absent Namespace already satisfies cleanup.
 6. Remove the corresponding addon finalizer only after the Works protected by it are gone.
 7. Clear `status.hostingNamespace`, its RelatedObject, and registration settings together, only after
    no hosted Work or hosted lifecycle finalizer remains.
@@ -484,7 +500,7 @@ the cross-namespace Works are gone.
 #### Missing hosting ManagedCluster
 
 If the hosting `ManagedCluster` disappears before claim ownership has been observed, the controller
-cannot know whether each claimed object was created for this addon or was pre-existing. Before
+cannot know whether the work agent acquired the Namespace for this instance. Before
 deleting the claim Work, it will persist `ReadOnly` for every uncertain resource and add an exact
 selective orphan rule. It will verify that safe Work shape before issuing deletion.
 This prevents deletion of a foreign object if stale feedback arrives later and avoids recreating an
@@ -553,7 +569,9 @@ Integration tests will cover:
 
 - two instances of one addon on the same hosting cluster receiving different namespaces while using
   identical names for their namespaced runtime objects;
-- an unannotated generated-name collision remaining unchanged and blocking runtime creation;
+- a pre-created Namespace at the generated name keeping its UID as the writable claim adds the
+  expected annotation, followed by runtime delivery and deletion of that Namespace on uninstall;
+- an ownership change between the read and the adoption write causing a fresh ownership check;
 - a namespace owned by another addon producing `HostingResourceConflict`;
 - registration Secret and Lease creation only after ownership has been verified;
 - replacement of a registration Secret with an unrelated Secret between its ownership check and
@@ -563,6 +581,8 @@ Integration tests will cover:
 - deletion before the first claim apply result retaining the addon until cleanup ends;
 - cleanup after an invalid Namespace update without applying the rejected state or recreating a
   missing Namespace;
+- deletion preserving an unannotated Namespace even when its UID is tracked, and preserving a
+  same-name replacement even when its annotation matches;
 - a foreign Namespace appearing between the agent's ownership check and write remaining untouched;
 - restoration of declared Namespace fields while preserving unrelated annotation keys;
 - Namespace claim behavior with the cluster-scoped resource option both enabled and disabled;
@@ -664,11 +684,11 @@ inspect while retaining an explicit collision check.
 and template rendering need one authoritative value with clear API ownership and conversion
 semantics. The typed status field provides that value, while RelatedObjects remains useful to users.
 
-### Adopt an existing unannotated namespace
+### Require the owner annotation on a pre-created namespace
 
-Adding the expected annotation to an existing namespace would allow the addon to take over resources
-that belong to a user or another controller. A live owner check before each write prevents that
-adoption.
+Requiring an operator to set the annotation before installation would block an addon whose dedicated
+Namespace already exists at the generated name. The opted-in claim can establish ownership itself.
+A different instance's annotation still prevents adoption.
 
 ### Apply without checking the owner
 
